@@ -199,11 +199,15 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         }
 
         "sync_collection" => {
+            use anki_proto::sync::{
+                sync_collection_response::ChangesRequired,
+                FullUploadOrDownloadRequest,
+            };
             let hkey = params["hkey"]
                 .as_str()
                 .ok_or_else(|| anyhow!("missing hkey"))?
                 .to_string();
-            let endpoint = params["endpoint"]
+            let mut endpoint = params["endpoint"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
@@ -221,20 +225,71 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
                 media_db_path: media_db.to_string_lossy().into_owned(),
                 ..Default::default()
             })?;
-            let sync_res = backend.sync_collection(SyncCollectionRequest {
-                auth: Some(SyncAuth {
-                    hkey,
-                    endpoint,
-                    io_timeout_secs: None,
-                }),
-                sync_media: true,
-            });
+            let sync_res: Result<_> = (|| {
+                let res = backend.sync_collection(SyncCollectionRequest {
+                    auth: Some(SyncAuth {
+                        hkey: hkey.clone(),
+                        endpoint: endpoint.clone(),
+                        io_timeout_secs: None,
+                    }),
+                    sync_media: true,
+                })?;
+                if let Some(new_ep) = res.new_endpoint.as_ref().filter(|s| !s.trim().is_empty()) {
+                    endpoint = Some(new_ep.clone());
+                }
+                let req_kind = res.required();
+                match req_kind {
+                    ChangesRequired::FullDownload => {
+                        backend.full_upload_or_download(FullUploadOrDownloadRequest {
+                            auth: Some(SyncAuth {
+                                hkey: hkey.clone(),
+                                endpoint: endpoint.clone(),
+                                io_timeout_secs: None,
+                            }),
+                            upload: false,
+                            server_usn: Some(res.server_media_usn),
+                        })?;
+                    }
+                    ChangesRequired::FullSync => {
+                        return Err(anyhow!(
+                            "Full sync required (local and AnkiWeb collections diverged); delete /mnt/us/anki_data/collection.anki2* to download from AnkiWeb"
+                        ));
+                    }
+                    ChangesRequired::FullUpload => {
+                        backend.full_upload_or_download(FullUploadOrDownloadRequest {
+                            auth: Some(SyncAuth {
+                                hkey: hkey.clone(),
+                                endpoint: endpoint.clone(),
+                                io_timeout_secs: None,
+                            }),
+                            upload: true,
+                            server_usn: Some(res.server_media_usn),
+                        })?;
+                    }
+                    ChangesRequired::NoChanges | ChangesRequired::NormalSync => {}
+                }
+                // Wait briefly for background media sync so close_collection doesn't abort it
+                for _ in 0..300 {
+                    if let Ok(st) = backend.media_sync_status() {
+                        if !st.active {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Ok((req_kind, endpoint))
+            })();
             let _ = backend.close_collection(CloseCollectionRequest {
                 downgrade_to_schema11: false,
                 ..Default::default()
             });
-            let res = sync_res?;
-            Ok(serde_json::json!({ "required": format!("{:?}", res.required()) }))
+            let (req_kind, final_endpoint) = sync_res?;
+            Ok(serde_json::json!({
+                "required": format!("{:?}", req_kind),
+                "endpoint": final_endpoint,
+            }))
         }
 
         _ => Err(anyhow!("unknown method: {}", method)),
