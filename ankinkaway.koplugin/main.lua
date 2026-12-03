@@ -150,7 +150,7 @@ function AnkInkAway:_doSyncWithAnkiWeb()
     end
 
     if self.settings.hkey then
-        local _, err = RPC:call("sync_collection", {
+        local sync_res, err = RPC:call("sync_collection", {
             hkey = self.settings.hkey,
             endpoint = self.settings.endpoint,
         })
@@ -195,7 +195,7 @@ function AnkInkAway:_doSyncWithAnkiWeb()
                     self.settings.hkey = auth.hkey
                     self.settings.endpoint = auth.endpoint or endpoint
                     G_reader_settings:saveSetting("ankinkaway", self.settings)
-                    local _, serr = RPC:call("sync_collection", {
+                    local sync_res2, serr = RPC:call("sync_collection", {
                         hkey = self.settings.hkey,
                         endpoint = self.settings.endpoint,
                     })
