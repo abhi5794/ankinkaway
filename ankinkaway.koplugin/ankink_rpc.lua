@@ -17,9 +17,9 @@ function RPC:ensureDaemon(plugin_dir)
     local src = plugin_dir .. "/bin/ankink-bridge"
     local bin = "/tmp/ankink-bridge"
     os.execute(string.format(
-     'mkdir -p "%s" && rm -f "%s" && cp -f "%s" "%s" >/tmp/ankink-bridge.log 2>&1 && chmod +x "%s" >>/tmp/ankink-bridge.log 2>&1 && "%s" "%s" >>/tmp/ankink-bridge.log 2>&1 &',
-     self.data_dir, bin, src, bin, bin, bin, self.data_dir
-     ))
+            'mkdir -p "%s" && rm -f "%s" && cp -f "%s" "%s" >/tmp/ankink-bridge.log 2>&1 && chmod +x "%s" >>/tmp/ankink-bridge.log 2>&1 && ([ -f /mnt/us/koreader/data/ca-bundle.crt ] && export SSL_CERT_FILE=/mnt/us/koreader/data/ca-bundle.crt; "%s" "%s" >>/tmp/ankink-bridge.log 2>&1) &',
+            self.data_dir, bin, src, bin, bin, bin, self.data_dir
+        ))
     local last_err = err
     for _ = 1, 25 do
         socket.sleep(0.1)
