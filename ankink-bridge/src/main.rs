@@ -102,13 +102,13 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
             let mut queue = col.get_queued_cards(1, false)?;
             if let Some(queued) = queue.cards.pop() {
                 let card = queued.card;
-                let rendered = col.render_existing_card(card.id, false, false)?;
+                let rendered = col.render_existing_card(card.id(), false, false)?;
                 let labels = col.describe_next_states(&queued.states)?;
                 let media_dir = data_dir.join("collection.media");
                 Ok(serde_json::json!({
                     "has_card": true,
-                    "card_id": card.id.0,
-                    "note_id": card.note_id.0,
+                    "card_id": card.id().0,
+                    "note_id": card.note_id().0,
                     "front_html": rendered.question().into_owned(),
                     "back_html": rendered.answer().into_owned(),
                     "css": rendered.css,
