@@ -15,12 +15,15 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local _ = require("gettext")
 
+local has_stylus_api = Device.input and Device.input.registerStylusCallback ~= nil
+
 local ScratchCanvas = InputContainer:extend{
     width = 1200,
     height = 700,
     night_mode = false,
     pen_width = 4,
     eraser_mode = false,
+    allow_touch = not has_stylus_api,
     stabilizer = 0.25,
     strokes = nil,
     active_stroke = nil,
@@ -53,13 +56,6 @@ function ScratchCanvas:containsPoint(x, y)
     end
     return x >= self.dimen.x and x < (self.dimen.x + self.width)
        and y >= self.dimen.y and y < (self.dimen.y + self.height)
-end
-
-function ScratchCanvas:isStylusOrAllowed(ges)
-    if ges.tool == "palm" then
-        return false
-    end
-    return true
 end
 
 function ScratchCanvas:colors(eraser)
@@ -173,17 +169,17 @@ function ScratchCanvas:endStroke()
     self.last_pt = nil
 end
 
+-- Touchscreen events on the canvas are swallowed when allow_touch == false (palm rejection)
 function ScratchCanvas:onDrawTap(arg, ges)
-    if not self:isStylusOrAllowed(ges) then return false end
+    if not self.allow_touch then return true end
     self:endStroke()
-    local use_eraser = (ges.tool == "rubber")
-    self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, use_eraser)
+    self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     self:endStroke()
     return true
 end
 
 function ScratchCanvas:onDrawPan(arg, ges)
-    if not self:isStylusOrAllowed(ges) then return false end
+    if not self.allow_touch then return true end
     if not self.active_stroke then
         self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     else
@@ -193,11 +189,13 @@ function ScratchCanvas:onDrawPan(arg, ges)
 end
 
 function ScratchCanvas:onDrawPanRelease()
+    if not self.allow_touch then return true end
     self:endStroke()
     return true
 end
 
 function ScratchCanvas:onDrawSwipe()
+    if not self.allow_touch then return true end
     self:endStroke()
     return true
 end
@@ -255,15 +253,29 @@ function ScratchpadPopup:init()
     end
 
     local prev_strokes = self.canvas and self.canvas.strokes or {}
+    local prev_touch = self.canvas and self.canvas.allow_touch
     self.canvas = ScratchCanvas:new{
         width = pw - 12,
         height = ph - 88,
         night_mode = self.night_mode,
         strokes = prev_strokes,
+        allow_touch = (prev_touch ~= nil) and prev_touch or (not has_stylus_api),
         parent_popup = self,
     }
 
     local btn_pad = Size.padding.small
+    local touch_btn
+    touch_btn = Button:new{
+        text = self.canvas.allow_touch and _("Touch:On") or _("Touch:Off"),
+        padding_h = btn_pad,
+        show_parent = self,
+        callback = function()
+            self.canvas.allow_touch = not self.canvas.allow_touch
+            touch_btn:setText(self.canvas.allow_touch and _("Touch:On") or _("Touch:Off"), touch_btn.width)
+            UIManager:setDirty(self, "ui")
+        end,
+    }
+
     local toolbar = HorizontalGroup:new{
         Button:new{
             text = _("Pen/Erase"),
@@ -281,6 +293,7 @@ function ScratchpadPopup:init()
                 self.canvas.pen_width = (self.canvas.pen_width % 8) + 2
             end,
         },
+        touch_btn,
         Button:new{
             text = _("Undo"),
             padding_h = btn_pad,
@@ -304,12 +317,6 @@ function ScratchpadPopup:init()
                     timeout = 2,
                 })
             end,
-        },
-        Button:new{
-            text = _("InkAway"),
-            padding_h = btn_pad,
-            show_parent = self,
-            callback = function() self:openFullInkAway() end,
         },
         Button:new{
             text = _("Mode"),
@@ -352,7 +359,7 @@ function ScratchpadPopup:init()
         }
     end
 
-    if Device.input and Device.input.registerStylusCallback then
+    if has_stylus_api then
         Device.input:registerStylusCallback(function(inp, slot)
             if not self.canvas then return false end
             if not slot.id or slot.id == -1 then
@@ -383,6 +390,7 @@ function ScratchpadPopup:onCloseWidget()
     if Device.input and Device.input.unregisterStylusCallback then
         Device.input:unregisterStylusCallback()
     end
+    UIManager:setDirty("all", "ui")
 end
 
 function ScratchpadPopup:cycleMode()
@@ -391,23 +399,6 @@ function ScratchpadPopup:cycleMode()
     UIManager:close(self)
     self:init()
     UIManager:show(self, "ui")
-end
-
-function ScratchpadPopup:openFullInkAway()
-    local menu_items = self.ui and self.ui.menu and self.ui.menu.menu_items
-    if menu_items then
-        for _, item in pairs(menu_items) do
-            if type(item) == "table" and type(item.text) == "string"
-                and item.text:match("^Ink Away") and type(item.callback) == "function" then
-                item.callback()
-                return
-            end
-        end
-    end
-    UIManager:show(InfoMessage:new{
-        text = _("Could not auto-launch Ink Away. Open it from Top Menu -> Tools -> Ink Away (drawing canvas)."),
-        timeout = 3,
-    })
 end
 
 return ScratchpadPopup
