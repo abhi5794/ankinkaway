@@ -1,4 +1,5 @@
 local Blitbuffer = require("ffi/blitbuffer")
+local BottomContainer = require("ui/widget/container/bottomcontainer")
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -7,7 +8,6 @@ local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
-local MovableContainer = require("ui/widget/container/movablecontainer")
 local Screen = require("device").screen
 local Size = require("ui/size")
 local UIManager = require("ui/uimanager")
@@ -24,6 +24,7 @@ local ScratchCanvas = InputContainer:extend{
     strokes = nil,
     active_stroke = nil,
     last_pt = nil,
+    parent_popup = nil,
 }
 
 function ScratchCanvas:init()
@@ -116,7 +117,7 @@ function ScratchCanvas:onDrawTap(arg, ges)
         eraser = use_eraser,
         pts = { pt, { x = pt.x + 1, y = pt.y + 1, p = pt.p } },
     })
-    UIManager:setDirty(self, function() return "fast", self.dimen end)
+    UIManager:setDirty(self.parent_popup or self, function() return "fast", self.dimen end)
     return true
 end
 
@@ -134,7 +135,7 @@ function ScratchCanvas:onDrawPan(arg, ges)
     end
     local pt = self:toLocalPoint(ges)
     table.insert(self.active_stroke.pts, pt)
-    UIManager:setDirty(self, function() return "fast", self.dimen end)
+    UIManager:setDirty(self.parent_popup or self, function() return "fast", self.dimen end)
     return true
 end
 
@@ -147,7 +148,7 @@ end
 function ScratchCanvas:undo()
     if #self.strokes > 0 then
         table.remove(self.strokes)
-        UIManager:setDirty(self, function() return "ui", self.dimen end)
+        UIManager:setDirty(self.parent_popup or self, function() return "ui", self.dimen end)
     end
 end
 
@@ -155,7 +156,7 @@ function ScratchCanvas:clear()
     self.strokes = {}
     self.active_stroke = nil
     self.last_pt = nil
-    UIManager:setDirty(self, function() return "ui", self.dimen end)
+    UIManager:setDirty(self.parent_popup or self, function() return "ui", self.dimen end)
 end
 
 function ScratchCanvas:savePng(card_id)
@@ -190,7 +191,7 @@ function ScratchpadPopup:init()
             pw, ph = sw - 24, math.floor(sh * 0.42)
         end
     else
-        pw = math.floor(sw * 0.80)
+        pw = math.floor(sw * 0.92)
         ph = math.floor(sh * 0.36)
     end
 
@@ -200,6 +201,7 @@ function ScratchpadPopup:init()
         height = ph - 78,
         night_mode = self.night_mode,
         strokes = prev_strokes,
+        parent_popup = self,
     }
 
     local toolbar = HorizontalGroup:new{
@@ -263,7 +265,10 @@ function ScratchpadPopup:init()
     }
 
     if self.mode == "floating" then
-        self[1] = MovableContainer:new{ box }
+        self[1] = BottomContainer:new{
+            dimen = Geom:new{ w = sw, h = sh },
+            box,
+        }
     else
         self[1] = CenterContainer:new{
             dimen = Geom:new{ w = sw, h = sh },
