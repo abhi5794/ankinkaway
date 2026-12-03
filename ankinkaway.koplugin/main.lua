@@ -94,9 +94,10 @@ function AnkInkAway:openDeckList()
 end
 
 function AnkInkAway:syncWithAnkiWeb()
-    NetworkMgr:willRerunWhenOnline(function()
-        self:_doSyncWithAnkiWeb()
-    end)
+    if NetworkMgr:willRerunWhenOnline(function() self:syncWithAnkiWeb() end) then
+        return
+    end
+    self:_doSyncWithAnkiWeb()
 end
 
 function AnkInkAway:_doSyncWithAnkiWeb()
@@ -185,7 +186,7 @@ function AnkInkAway:startReview()
             }
             scratchpad._open = true
             reviewer.scratchpad = scratchpad
-            UIManager:show(scratchpad)
+            UIManager:show(scratchpad, "ui")
         end
     end
 
