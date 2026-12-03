@@ -45,9 +45,10 @@ jobs:
           sudo ln -sf /usr/local/zig/zig /usr/local/bin/zig
           rm zig.tar.xz
 
-      - name: Install Rust + armv7hf target
+      - name: Install Rust 1.99.0 + armv7hf target
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.99.0"
           targets: armv7-unknown-linux-gnueabihf
 
       - name: Install cargo-zigbuild
