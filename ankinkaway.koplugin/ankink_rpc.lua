@@ -14,10 +14,11 @@ function RPC:ensureDaemon(plugin_dir)
     if ok then
         return true
     end
-    local bin = plugin_dir .. "/bin/ankink-bridge"
+    local src = plugin_dir .. "/bin/ankink-bridge"
+    local bin = "/tmp/ankink-bridge"
     os.execute(string.format(
-        'mkdir -p "%s" && chmod +x "%s" && "%s" "%s" >/tmp/ankink-bridge.log 2>&1 &',
-        self.data_dir, bin, bin, self.data_dir
+        'mkdir -p "%s" && cp -f "%s" "%s" >/tmp/ankink-bridge.log 2>&1 && chmod +x "%s" >>/tmp/ankink-bridge.log 2>&1 && "%s" "%s" >>/tmp/ankink-bridge.log 2>&1 &',
+        self.data_dir, src, bin, bin, bin, self.data_dir
     ))
     local last_err = err
     for _ = 1, 25 do
@@ -28,7 +29,7 @@ function RPC:ensureDaemon(plugin_dir)
         end
     end
     logger.warn("AnkInkAway: failed to connect to ankink-bridge:", last_err)
-    return false
+    return false, last_err
 end
 
 function RPC:call(method, params)
