@@ -31,9 +31,13 @@ function AnkInkAway:addToMainMenu(menu_items)
 end
 
 function AnkInkAway:ensureReady()
-    if not RPC:ensureDaemon(self.path) then
+    local ok, err = RPC:ensureDaemon(self.path)
+    if not ok then
+        local f = io.open("/tmp/ankink-bridge.log", "r")
+        local log_txt = f and f:read("*a") or "(no /tmp/ankink-bridge.log)"
+        if f then f:close() end
         UIManager:show(InfoMessage:new{
-            text = _("Could not start ankink-bridge daemon. Check bin/ankink-bridge and /tmp/ankink-bridge.log."),
+            text = _("Could not start ankink-bridge daemon.\nRPC err: ") .. tostring(err) .. "\nLog: " .. log_txt,
         })
         return false
     end
