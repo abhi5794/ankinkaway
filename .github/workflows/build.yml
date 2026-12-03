@@ -20,11 +20,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system build tools (protoc, zig, luajit, zip)
+      - name: Install system build tools (protoc 28.3, zig, luajit, zip)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            protobuf-compiler \
             pkg-config \
             cmake \
             luajit \
@@ -32,6 +31,14 @@ jobs:
             unzip \
             zip \
             xz-utils
+
+          # Install modern protoc 28.3 (Ubuntu 22.04 apt ships 3.12.4 which fails prost-build)
+          curl -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-x86_64.zip -o protoc.zip
+          sudo unzip -qo protoc.zip -d /usr/local
+          rm protoc.zip
+          protoc --version
+
+          # Install Zig 0.13.0 for cargo-zigbuild (GLIBC 2.28 armhf compatibility)
           curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o zig.tar.xz
           tar -xf zig.tar.xz
           sudo mv zig-linux-x86_64-0.13.0 /usr/local/zig
@@ -56,7 +63,9 @@ jobs:
 
       - name: Build ankink-bridge for Kindle Scribe Gen 1 (armv7hf / GLIBC 2.28)
         env:
-          PROTOC: /usr/bin/protoc
+          PROTOC: /usr/local/bin/protoc
+          PROTOC_INCLUDE: /usr/local/include
+          PROTOC_BINARY: /usr/local/bin/protoc
         run: |
           cd ankink-bridge
           cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.28
