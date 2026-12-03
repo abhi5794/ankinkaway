@@ -15,6 +15,14 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local _ = require("gettext")
 
+local ffi = require("ffi")
+local C = ffi.C
+require("ffi/linux_input_h")
+
+local TOOL_TYPE_PEN = 1
+local TOOL_TYPE_ERASER = 2
+local TOOL_TYPE_HIGHLIGHTER = 3
+
 local has_stylus_api = Device.input and Device.input.registerStylusCallback ~= nil
 
 local EXTRA_SWALLOW_GESTURES = {
@@ -29,6 +37,60 @@ local POPUP_SWALLOW_GESTURES = {
 }
 
 local MAX_STROKE_JUMP_PX = 120
+
+local mt_fds = {}
+local pen_fds = {}
+local active_scratchpad = nil
+local hook_installed = false
+
+local function installScribeInputHook()
+    if hook_installed or not Device.input or not Device.input.registerEventAdjustHook then
+        return
+    end
+    hook_installed = true
+    if Device.touch_dev and Device.input.opened_devices and Device.input.opened_devices[Device.touch_dev] then
+        mt_fds[Device.input.opened_devices[Device.touch_dev]] = true
+    end
+    Device.input:registerEventAdjustHook(function(inp, ev)
+        if not active_scratchpad then return end
+        local fd = ev.fd
+        if fd then
+            if ev.type == C.EV_ABS and (
+                ev.code == C.ABS_MT_SLOT
+                or ev.code == C.ABS_MT_TRACKING_ID
+                or ev.code == C.ABS_MT_POSITION_X
+                or ev.code == C.ABS_MT_POSITION_Y
+                or ev.code == C.ABS_MT_TOUCH_MAJOR
+            ) then
+                mt_fds[fd] = true
+                pen_fds[fd] = nil
+            elseif (ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER))
+                or (ev.type == C.EV_ABS and ev.code == C.ABS_DISTANCE) then
+                pen_fds[fd] = true
+                mt_fds[fd] = nil
+            end
+        end
+
+        -- 1. Strip pt_mt's legacy ABS_X/ABS_Y/BTN_TOUCH so palm never writes into pen_slot (slot 4)
+        if fd and mt_fds[fd] then
+            if (ev.type == C.EV_ABS and (ev.code == C.ABS_X or ev.code == C.ABS_Y or ev.code == C.ABS_PRESSURE))
+                or (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH) then
+                ev.type = 0xFF
+                return
+            end
+        end
+
+        -- 2. Keep WacomDigitizer locked to pen_slot even when pt_mt switches cur_slot to 0/1
+        if fd and pen_fds[fd] then
+            if (ev.type == C.EV_ABS and (ev.code == C.ABS_X or ev.code == C.ABS_Y or ev.code == C.ABS_PRESSURE or ev.code == C.ABS_DISTANCE))
+                or (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH) then
+                if inp.setupSlotData and inp.pen_slot then
+                    inp:setupSlotData(inp.pen_slot)
+                end
+            end
+        end
+    end)
+end
 
 local ScratchCanvas = InputContainer:extend{
     width = 1200,
@@ -195,7 +257,6 @@ function ScratchCanvas:moveStroke(sx, sy, pressure, force_eraser)
             if self.jump_streak < 3 then
                 return
             end
-            -- Pen genuinely relocated without a lift event; start a new stroke cleanly
             self:beginStroke(sx, sy, pressure, force_eraser)
             return
         end
@@ -412,13 +473,16 @@ function ScratchpadPopup:init()
         }
     end
 
+    active_scratchpad = self
+    installScribeInputHook()
+
     if has_stylus_api then
         Device.input:registerStylusCallback(function(inp, slot)
             if not self.canvas then return false end
             local is_pen_tool = (
-                slot.tool == inp.TOOL_TYPE_PEN
-                or slot.tool == inp.TOOL_TYPE_ERASER
-                or slot.tool == inp.TOOL_TYPE_HIGHLIGHTER
+                slot.tool == TOOL_TYPE_PEN
+                or slot.tool == TOOL_TYPE_ERASER
+                or slot.tool == TOOL_TYPE_HIGHLIGHTER
             )
             if not is_pen_tool or not slot.id or slot.id == -1 then
                 if self.canvas.active_stroke then
@@ -428,7 +492,7 @@ function ScratchpadPopup:init()
                 return false
             end
             if not slot.x or not slot.y then return false end
-            local is_eraser = (slot.tool == inp.TOOL_TYPE_ERASER)
+            local is_eraser = (slot.tool == TOOL_TYPE_ERASER)
             if self.canvas.active_stroke then
                 if self.canvas:containsPoint(slot.x, slot.y) then
                     self.canvas:moveStroke(slot.x, slot.y, nil, is_eraser)
@@ -446,6 +510,7 @@ function ScratchpadPopup:init()
 end
 
 function ScratchpadPopup:onCloseWidget()
+    active_scratchpad = nil
     if self.canvas then
         self.canvas:endStroke()
     end
