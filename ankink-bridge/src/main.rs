@@ -7,10 +7,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anki::cards::CardId;
+use anki::card::CardId;
 use anki::collection::{Collection, CollectionBuilder};
 use anki::decks::DeckId;
-use anki::scheduler::states::card_state::Rating;
+use anki::scheduler::answering::Rating;
 
 const SOCK_PATH: &str = "/tmp/ankink-bridge.sock";
 
@@ -56,7 +56,7 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
             let col = ensure_collection(&mut guard)?;
             let tree = col.deck_tree(None)?;
             let mut out = Vec::new();
-            fn walk(node: &anki::decks::DeckTreeNode, out: &mut Vec<Value>) {
+            fn walk(node: &anki_proto::decks::DeckTreeNode, out: &mut Vec<Value>) {
                 out.push(serde_json::json!({
                     "id": node.deck_id,
                     "name": node.name,
