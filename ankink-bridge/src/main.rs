@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anki::backend::{init_backend, Backend};
@@ -19,7 +19,7 @@ use anki_proto::decks::DeckTreeNode;
 use anki_proto::scheduler::bury_or_suspend_cards_request::Mode as BuryOrSuspendMode;
 use anki_proto::sync::{SyncAuth, SyncCollectionRequest, SyncLoginRequest};
 
-const SOCK_PATH: &str = "/tmp/ankink-bridge.sock";
+const LISTEN_ADDR: &str = "127.0.0.1:47321";
 
 struct AppState {
     col: Option<Collection>,
@@ -241,7 +241,7 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
     }
 }
 
-fn handle_client(stream: UnixStream, state: Arc<Mutex<AppState>>) {
+fn handle_client(stream: TcpStream, state: Arc<Mutex<AppState>>) {
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -290,11 +290,8 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/us/anki_data"));
 
-    if Path::new(SOCK_PATH).exists() {
-        let _ = fs::remove_file(SOCK_PATH);
-    }
 
-    let listener = UnixListener::bind(SOCK_PATH)?;
+    let listener = TcpListener::bind(LISTEN_ADDR)?;
     let state = Arc::new(Mutex::new(AppState {
         col: None,
         backend: None,
