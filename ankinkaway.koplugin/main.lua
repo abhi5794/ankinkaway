@@ -16,6 +16,33 @@ local AnkInkAway = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local function readAnkiIni(paths)
+    for _, path in ipairs(paths) do
+        if path then
+            local f = io.open(path, "r")
+            if f then
+                local cfg = {}
+                for line in f:lines() do
+                    line = line:gsub("\r$", "")
+                    if not line:match("^%s*[#;%[]") then
+                        local k, v = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+                        if k and v and v ~= "" then
+                            cfg[k:lower()] = v
+                        end
+                    end
+                end
+                f:close()
+                if cfg.username and cfg.password
+                    and cfg.username ~= "your_email@example.com"
+                    and cfg.password ~= "your_ankiweb_password" then
+                    return cfg
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function AnkInkAway:init()
     self.ui.menu:registerToMainMenu(self)
     self.settings = G_reader_settings:readSetting("ankinkaway") or {}
@@ -101,6 +128,27 @@ function AnkInkAway:syncWithAnkiWeb()
 end
 
 function AnkInkAway:_doSyncWithAnkiWeb()
+    if not self.settings.hkey then
+        local ini = readAnkiIni({
+            "/mnt/us/anki_data/ankiweb.ini",
+            self.path and (self.path .. "/ankiweb.ini") or nil,
+        })
+        if ini then
+            local auth, lerr = RPC:call("sync_login", {
+                username = ini.username,
+                password = ini.password,
+                endpoint = ini.endpoint,
+            })
+            if not auth then
+                UIManager:show(InfoMessage:new{ text = _("Login failed: ") .. tostring(lerr) })
+                return
+            end
+            self.settings.hkey = auth.hkey
+            self.settings.endpoint = auth.endpoint or ini.endpoint
+            G_reader_settings:saveSetting("ankinkaway", self.settings)
+        end
+    end
+
     if self.settings.hkey then
         local _, err = RPC:call("sync_collection", {
             hkey = self.settings.hkey,
@@ -173,6 +221,7 @@ function AnkInkAway:startReview()
         if scratchpad and scratchpad._open then
             scratchpad._open = false
             UIManager:close(scratchpad)
+            UIManager:setDirty(reviewer, "ui")
         else
             scratchpad = ScratchpadPopup:new{
                 ui = self.ui,
@@ -182,6 +231,7 @@ function AnkInkAway:startReview()
                 card_id = (reviewer.card and reviewer.card.card_id) or nil,
                 on_close = function()
                     scratchpad._open = false
+                    UIManager:setDirty(reviewer, "ui")
                 end,
             }
             scratchpad._open = true
