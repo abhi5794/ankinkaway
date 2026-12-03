@@ -1,3 +1,4 @@
+local NetworkMgr = require("ui/network/manager")
 local InfoMessage = require("ui/widget/infomessage")
 local Menu = require("ui/widget/menu")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
@@ -93,6 +94,12 @@ function AnkInkAway:openDeckList()
 end
 
 function AnkInkAway:syncWithAnkiWeb()
+    NetworkMgr:willRerunWhenOnline(function()
+        self:_doSyncWithAnkiWeb()
+    end)
+end
+
+function AnkInkAway:_doSyncWithAnkiWeb()
     if self.settings.hkey then
         local _, err = RPC:call("sync_collection", {
             hkey = self.settings.hkey,
