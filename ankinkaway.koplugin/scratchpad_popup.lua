@@ -28,6 +28,8 @@ local POPUP_SWALLOW_GESTURES = {
     "inward_pan", "outward_pan", "spread", "pinch", "rotate", "multiswipe",
 }
 
+local MAX_STROKE_JUMP_PX = 120
+
 local ScratchCanvas = InputContainer:extend{
     width = 1200,
     height = 700,
@@ -39,6 +41,8 @@ local ScratchCanvas = InputContainer:extend{
     strokes = nil,
     active_stroke = nil,
     last_pt = nil,
+    raw_last_pt = nil,
+    jump_streak = 0,
     parent_popup = nil,
 }
 
@@ -144,9 +148,14 @@ function ScratchCanvas:drawLiveSegment(p1, p2, w, eraser)
     Screen:refreshFast(rx, ry, rw, rh)
 end
 
-function ScratchCanvas:makeLocalPoint(sx, sy, pressure)
+function ScratchCanvas:toLocalCoords(sx, sy)
     local lx = math.max(0, math.min(self.width - 1, sx - (self.dimen.x or 0)))
     local ly = math.max(0, math.min(self.height - 1, sy - (self.dimen.y or 0)))
+    return lx, ly
+end
+
+function ScratchCanvas:makeLocalPoint(lx, ly, pressure)
+    self.raw_last_pt = { x = lx, y = ly }
     local p = pressure and math.max(0.4, math.min(2.2, pressure * 1.8)) or 1.0
     if self.last_pt and self.stabilizer > 0 then
         local a = 1.0 - self.stabilizer
@@ -160,8 +169,11 @@ end
 
 function ScratchCanvas:beginStroke(sx, sy, pressure, force_eraser)
     self.last_pt = nil
+    self.raw_last_pt = nil
+    self.jump_streak = 0
     local use_eraser = self.eraser_mode or force_eraser
-    local pt = self:makeLocalPoint(sx, sy, pressure)
+    local lx, ly = self:toLocalCoords(sx, sy)
+    local pt = self:makeLocalPoint(lx, ly, pressure)
     local bw = use_eraser and (self.pen_width * 4) or self.pen_width
     self.active_stroke = {
         base_width = bw,
@@ -172,10 +184,25 @@ function ScratchCanvas:beginStroke(sx, sy, pressure, force_eraser)
     self:drawLiveSegment(pt, { x = pt.x + 1, y = pt.y + 1, p = pt.p }, bw, use_eraser)
 end
 
-function ScratchCanvas:moveStroke(sx, sy, pressure)
+function ScratchCanvas:moveStroke(sx, sy, pressure, force_eraser)
     if not self.active_stroke then return end
+    local lx, ly = self:toLocalCoords(sx, sy)
+    if self.raw_last_pt then
+        local dx = math.abs(lx - self.raw_last_pt.x)
+        local dy = math.abs(ly - self.raw_last_pt.y)
+        if dx > MAX_STROKE_JUMP_PX or dy > MAX_STROKE_JUMP_PX then
+            self.jump_streak = self.jump_streak + 1
+            if self.jump_streak < 3 then
+                return
+            end
+            -- Pen genuinely relocated without a lift event; start a new stroke cleanly
+            self:beginStroke(sx, sy, pressure, force_eraser)
+            return
+        end
+    end
+    self.jump_streak = 0
     local prev = self.active_stroke.pts[#self.active_stroke.pts]
-    local pt = self:makeLocalPoint(sx, sy, pressure)
+    local pt = self:makeLocalPoint(lx, ly, pressure)
     table.insert(self.active_stroke.pts, pt)
     local w = math.max(1, math.floor(self.active_stroke.base_width * (pt.p or 1.0)))
     self:drawLiveSegment(prev, pt, w, self.active_stroke.eraser)
@@ -184,6 +211,8 @@ end
 function ScratchCanvas:endStroke()
     self.active_stroke = nil
     self.last_pt = nil
+    self.raw_last_pt = nil
+    self.jump_streak = 0
 end
 
 function ScratchCanvas:onDrawTap(arg, ges)
@@ -199,7 +228,7 @@ function ScratchCanvas:onDrawPan(arg, ges)
     if not self.active_stroke then
         self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     else
-        self:moveStroke(ges.pos.x, ges.pos.y, ges.pressure)
+        self:moveStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     end
     return true
 end
@@ -386,7 +415,12 @@ function ScratchpadPopup:init()
     if has_stylus_api then
         Device.input:registerStylusCallback(function(inp, slot)
             if not self.canvas then return false end
-            if not slot.id or slot.id == -1 then
+            local is_pen_tool = (
+                slot.tool == inp.TOOL_TYPE_PEN
+                or slot.tool == inp.TOOL_TYPE_ERASER
+                or slot.tool == inp.TOOL_TYPE_HIGHLIGHTER
+            )
+            if not is_pen_tool or not slot.id or slot.id == -1 then
                 if self.canvas.active_stroke then
                     self.canvas:endStroke()
                     return true
@@ -396,7 +430,11 @@ function ScratchpadPopup:init()
             if not slot.x or not slot.y then return false end
             local is_eraser = (slot.tool == inp.TOOL_TYPE_ERASER)
             if self.canvas.active_stroke then
-                self.canvas:moveStroke(slot.x, slot.y, nil)
+                if self.canvas:containsPoint(slot.x, slot.y) then
+                    self.canvas:moveStroke(slot.x, slot.y, nil, is_eraser)
+                else
+                    self.canvas:endStroke()
+                end
                 return true
             elseif self.canvas:containsPoint(slot.x, slot.y) then
                 self.canvas:beginStroke(slot.x, slot.y, nil, is_eraser)
