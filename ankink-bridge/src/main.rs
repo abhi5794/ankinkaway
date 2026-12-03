@@ -265,14 +265,14 @@ fn handle_client(stream: TcpStream, state: Arc<Mutex<AppState>>) {
                     id: req.id,
                     ok: false,
                     result: None,
-                    error: Some(e.to_string()),
+                    error: Some(format!("{:#}", e)),
                 },
             },
             Err(e) => RpcResponse {
                 id: 0,
                 ok: false,
                 result: None,
-                error: Some(e.to_string()),
+                error: Some(format!("{:#}", e)),
             },
         };
         let mut encoded = serde_json::to_string(&resp).unwrap();
