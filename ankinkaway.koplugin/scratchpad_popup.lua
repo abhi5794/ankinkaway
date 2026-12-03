@@ -17,6 +17,17 @@ local _ = require("gettext")
 
 local has_stylus_api = Device.input and Device.input.registerStylusCallback ~= nil
 
+local EXTRA_SWALLOW_GESTURES = {
+    "double_tap", "hold", "hold_pan", "hold_release",
+    "two_finger_tap", "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
+    "inward_pan", "outward_pan", "spread", "pinch", "rotate", "multiswipe",
+}
+
+local POPUP_SWALLOW_GESTURES = {
+    "two_finger_tap", "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
+    "inward_pan", "outward_pan", "spread", "pinch", "rotate", "multiswipe",
+}
+
 local ScratchCanvas = InputContainer:extend{
     width = 1200,
     height = 700,
@@ -48,6 +59,12 @@ function ScratchCanvas:init()
             GestureRange:new{ ges = "swipe", range = function() return self.dimen end },
         },
     }
+    for i, ges_name in ipairs(EXTRA_SWALLOW_GESTURES) do
+        self.ges_events["SwallowPalm" .. i] = {
+            GestureRange:new{ ges = ges_name, range = function() return self.dimen end },
+            handler = function() return true end,
+        }
+    end
 end
 
 function ScratchCanvas:containsPoint(x, y)
@@ -169,7 +186,6 @@ function ScratchCanvas:endStroke()
     self.last_pt = nil
 end
 
--- Touchscreen events on the canvas are swallowed when allow_touch == false (palm rejection)
 function ScratchCanvas:onDrawTap(arg, ges)
     if not self.allow_touch then return true end
     self:endStroke()
@@ -237,6 +253,14 @@ local ScratchpadPopup = InputContainer:extend{
 function ScratchpadPopup:init()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     self.dimen = Geom:new{ w = sw, h = sh }
+
+    self.ges_events = self.ges_events or {}
+    for i, ges_name in ipairs(POPUP_SWALLOW_GESTURES) do
+        self.ges_events["SwallowPopupPalm" .. i] = {
+            GestureRange:new{ ges = ges_name, range = function() return self.dimen end },
+            handler = function() return true end,
+        }
+    end
 
     local pw, ph
     if self.mode == "fullscreen" then
