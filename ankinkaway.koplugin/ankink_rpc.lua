@@ -1,14 +1,17 @@
 local json = require("rapidjson")
 local logger = require("logger")
+local socket = require("socket")
 
 local RPC = {
-    sock_path = "/tmp/ankink-bridge.sock",
+    host = "127.0.0.1",
+    port = 47321,
     data_dir = "/mnt/us/anki_data",
     next_id = 1,
 }
 
 function RPC:ensureDaemon(plugin_dir)
-    if self:ping() then
+    local ok, err = self:ping()
+    if ok then
         return true
     end
     local bin = plugin_dir .. "/bin/ankink-bridge"
@@ -16,24 +19,25 @@ function RPC:ensureDaemon(plugin_dir)
         'mkdir -p "%s" && chmod +x "%s" && "%s" "%s" >/tmp/ankink-bridge.log 2>&1 &',
         self.data_dir, bin, bin, self.data_dir
     ))
+    local last_err = err
     for _ = 1, 25 do
-        os.execute("usleep 100000")
-        if self:ping() then
+        socket.sleep(0.1)
+        ok, last_err = self:ping()
+        if ok then
             return true
         end
     end
-    logger.warn("AnkInkAway: failed to connect to ankink-bridge")
+    logger.warn("AnkInkAway: failed to connect to ankink-bridge:", last_err)
     return false
 end
 
 function RPC:call(method, params)
-    local ok_unix, unix = pcall(require, "socket.unix")
-    if not ok_unix then
-        return nil, "LuaSocket unix module unavailable"
+    local client, cerr = socket.tcp()
+    if not client then
+        return nil, cerr or "LuaSocket tcp unavailable"
     end
-    local client = unix()
     client:settimeout(30)
-    local ok, err = client:connect(self.sock_path)
+    local ok, err = client:connect(self.host, self.port)
     if not ok then
         client:close()
         return nil, err
@@ -45,22 +49,26 @@ function RPC:call(method, params)
         method = method,
         params = params or {},
     }) .. "\n"
-    client:send(payload)
+    local sent, serr = client:send(payload)
+    if not sent then
+        client:close()
+        return nil, serr
+    end
     local line, rerr = client:receive("*l")
     client:close()
     if not line then
         return nil, rerr
     end
-    local decoded = json.decode(line)
-    if not decoded or not decoded.ok then
-        return nil, (decoded and decoded.error) or "RPC error"
+    local dok, decoded = pcall(json.decode, line)
+    if not dok or not decoded or not decoded.ok then
+        return nil, (dok and decoded and decoded.error) or "RPC error"
     end
     return decoded.result
 end
 
 function RPC:ping()
-    local res = self:call("ping")
-    return res ~= nil
+    local res, err = self:call("ping")
+    return res ~= nil, err
 end
 
 return RPC
