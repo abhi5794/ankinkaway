@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use anki::card::CardId;
 use anki::collection::{Collection, CollectionBuilder};
 use anki::decks::DeckId;
-use anki::scheduler::answering::Rating;
+use anki::scheduler::answering::{CardAnswer, Rating};
+use anki::template::RenderedNode;
+use anki::timestamp::TimestampMillis;
 
 const SOCK_PATH: &str = "/tmp/ankink-bridge.sock";
 
