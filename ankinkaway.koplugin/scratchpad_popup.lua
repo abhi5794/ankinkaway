@@ -2,13 +2,14 @@ local Blitbuffer = require("ffi/blitbuffer")
 local BottomContainer = require("ui/widget/container/bottomcontainer")
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
+local Device = require("device")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
-local Screen = require("device").screen
+local Screen = Device.screen
 local Size = require("ui/size")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
@@ -20,7 +21,7 @@ local ScratchCanvas = InputContainer:extend{
     night_mode = false,
     pen_width = 4,
     eraser_mode = false,
-    stabilizer = 0.35,
+    stabilizer = 0.25,
     strokes = nil,
     active_stroke = nil,
     last_pt = nil,
@@ -40,7 +41,18 @@ function ScratchCanvas:init()
         DrawPanRelease = {
             GestureRange:new{ ges = "pan_release", range = function() return self.dimen end },
         },
+        DrawSwipe = {
+            GestureRange:new{ ges = "swipe", range = function() return self.dimen end },
+        },
     }
+end
+
+function ScratchCanvas:containsPoint(x, y)
+    if not self.dimen or not self.dimen.x or not self.dimen.y then
+        return false
+    end
+    return x >= self.dimen.x and x < (self.dimen.x + self.width)
+       and y >= self.dimen.y and y < (self.dimen.y + self.height)
 end
 
 function ScratchCanvas:isStylusOrAllowed(ges)
@@ -50,9 +62,14 @@ function ScratchCanvas:isStylusOrAllowed(ges)
     return true
 end
 
-function ScratchCanvas:renderStrokesToBuffer(bb, ox, oy)
+function ScratchCanvas:colors(eraser)
     local bg = self.night_mode and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
     local fg = self.night_mode and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
+    return eraser and bg or fg, bg, fg
+end
+
+function ScratchCanvas:renderStrokesToBuffer(bb, ox, oy)
+    local _, bg, fg = self:colors(false)
     bb:paintRect(ox, oy, self.width, self.height, bg)
 
     local dot_col = self.night_mode and Blitbuffer.COLOR_GRAY_4 or Blitbuffer.COLOR_GRAY_C
@@ -69,7 +86,7 @@ function ScratchCanvas:renderStrokesToBuffer(bb, ox, oy)
             local p1 = stroke.pts[i - 1]
             local p2 = stroke.pts[i]
             local w = math.max(1, math.floor(stroke.base_width * (p2.p or 1.0)))
-            self:drawSegment(bb, ox + p1.x, oy + p1.y, ox + p2.x, oy + p2.y, w, col)
+            self:drawSegment(bb, ox + p1.x, oy + p1.y, ox + p2.x, oy + p2.y, w, col, ox, oy)
         end
     end
 end
@@ -80,72 +97,113 @@ function ScratchCanvas:paintTo(bb, x, y)
     self:renderStrokesToBuffer(bb, x, y)
 end
 
-function ScratchCanvas:drawSegment(bb, x1, y1, x2, y2, w, col)
+function ScratchCanvas:drawSegment(bb, x1, y1, x2, y2, w, col, ox, oy)
+    ox = ox or self.dimen.x or 0
+    oy = oy or self.dimen.y or 0
+    local max_x = ox + self.width - w
+    local max_y = oy + self.height - w
     local dx = x2 - x1
     local dy = y2 - y1
     local steps = math.max(1, math.floor(math.max(math.abs(dx), math.abs(dy))))
     local half = math.floor(w / 2)
     for s = 0, steps do
         local t = s / steps
-        local px = math.floor(x1 + dx * t) - half
-        local py = math.floor(y1 + dy * t) - half
+        local px = math.max(ox, math.min(max_x, math.floor(x1 + dx * t) - half))
+        local py = math.max(oy, math.min(max_y, math.floor(y1 + dy * t) - half))
         bb:paintRect(px, py, w, w, col)
     end
+    local minx = math.max(ox, math.floor(math.min(x1, x2)) - half - 1)
+    local miny = math.max(oy, math.floor(math.min(y1, y2)) - half - 1)
+    local maxx = math.min(ox + self.width, math.ceil(math.max(x1, x2)) + w + 1)
+    local maxy = math.min(oy + self.height, math.ceil(math.max(y1, y2)) + w + 1)
+    return minx, miny, math.max(1, maxx - minx), math.max(1, maxy - miny)
 end
 
-function ScratchCanvas:toLocalPoint(ges)
-    local lx = math.max(0, math.min(self.width - 1, ges.pos.x - (self.dimen.x or 0)))
-    local ly = math.max(0, math.min(self.height - 1, ges.pos.y - (self.dimen.y or 0)))
-    local pressure = ges.pressure and math.max(0.4, math.min(2.2, ges.pressure * 1.8)) or 1.0
+function ScratchCanvas:drawLiveSegment(p1, p2, w, eraser)
+    if not self.dimen.x or not self.dimen.y then return end
+    local col = self:colors(eraser)
+    local rx, ry, rw, rh = self:drawSegment(
+        Screen.bb,
+        self.dimen.x + p1.x, self.dimen.y + p1.y,
+        self.dimen.x + p2.x, self.dimen.y + p2.y,
+        w, col, self.dimen.x, self.dimen.y
+    )
+    Screen:refreshFast(rx, ry, rw, rh)
+end
+
+function ScratchCanvas:makeLocalPoint(sx, sy, pressure)
+    local lx = math.max(0, math.min(self.width - 1, sx - (self.dimen.x or 0)))
+    local ly = math.max(0, math.min(self.height - 1, sy - (self.dimen.y or 0)))
+    local p = pressure and math.max(0.4, math.min(2.2, pressure * 1.8)) or 1.0
     if self.last_pt and self.stabilizer > 0 then
         local a = 1.0 - self.stabilizer
         lx = self.last_pt.x + (lx - self.last_pt.x) * a
         ly = self.last_pt.y + (ly - self.last_pt.y) * a
     end
-    local pt = { x = lx, y = ly, p = pressure }
+    local pt = { x = lx, y = ly, p = p }
     self.last_pt = pt
     return pt
 end
 
+function ScratchCanvas:beginStroke(sx, sy, pressure, force_eraser)
+    self.last_pt = nil
+    local use_eraser = self.eraser_mode or force_eraser
+    local pt = self:makeLocalPoint(sx, sy, pressure)
+    local bw = use_eraser and (self.pen_width * 4) or self.pen_width
+    self.active_stroke = {
+        base_width = bw,
+        eraser = use_eraser,
+        pts = { pt },
+    }
+    table.insert(self.strokes, self.active_stroke)
+    self:drawLiveSegment(pt, { x = pt.x + 1, y = pt.y + 1, p = pt.p }, bw, use_eraser)
+end
+
+function ScratchCanvas:moveStroke(sx, sy, pressure)
+    if not self.active_stroke then return end
+    local prev = self.active_stroke.pts[#self.active_stroke.pts]
+    local pt = self:makeLocalPoint(sx, sy, pressure)
+    table.insert(self.active_stroke.pts, pt)
+    local w = math.max(1, math.floor(self.active_stroke.base_width * (pt.p or 1.0)))
+    self:drawLiveSegment(prev, pt, w, self.active_stroke.eraser)
+end
+
+function ScratchCanvas:endStroke()
+    self.active_stroke = nil
+    self.last_pt = nil
+end
+
 function ScratchCanvas:onDrawTap(arg, ges)
     if not self:isStylusOrAllowed(ges) then return false end
-    self.last_pt = nil
-    local pt = self:toLocalPoint(ges)
-    local use_eraser = self.eraser_mode or (ges.tool == "rubber")
-    table.insert(self.strokes, {
-        base_width = use_eraser and (self.pen_width * 4) or self.pen_width,
-        eraser = use_eraser,
-        pts = { pt, { x = pt.x + 1, y = pt.y + 1, p = pt.p } },
-    })
-    UIManager:setDirty(self.parent_popup or self, function() return "fast", self.dimen end)
+    self:endStroke()
+    local use_eraser = (ges.tool == "rubber")
+    self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, use_eraser)
+    self:endStroke()
     return true
 end
 
 function ScratchCanvas:onDrawPan(arg, ges)
     if not self:isStylusOrAllowed(ges) then return false end
     if not self.active_stroke then
-        self.last_pt = nil
-        local use_eraser = self.eraser_mode or (ges.tool == "rubber")
-        self.active_stroke = {
-            base_width = use_eraser and (self.pen_width * 4) or self.pen_width,
-            eraser = use_eraser,
-            pts = {},
-        }
-        table.insert(self.strokes, self.active_stroke)
+        self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
+    else
+        self:moveStroke(ges.pos.x, ges.pos.y, ges.pressure)
     end
-    local pt = self:toLocalPoint(ges)
-    table.insert(self.active_stroke.pts, pt)
-    UIManager:setDirty(self.parent_popup or self, function() return "fast", self.dimen end)
     return true
 end
 
 function ScratchCanvas:onDrawPanRelease()
-    self.active_stroke = nil
-    self.last_pt = nil
+    self:endStroke()
+    return true
+end
+
+function ScratchCanvas:onDrawSwipe()
+    self:endStroke()
     return true
 end
 
 function ScratchCanvas:undo()
+    self:endStroke()
     if #self.strokes > 0 then
         table.remove(self.strokes)
         UIManager:setDirty(self.parent_popup or self, function() return "ui", self.dimen end)
@@ -153,9 +211,8 @@ function ScratchCanvas:undo()
 end
 
 function ScratchCanvas:clear()
+    self:endStroke()
     self.strokes = {}
-    self.active_stroke = nil
-    self.last_pt = nil
     UIManager:setDirty(self.parent_popup or self, function() return "ui", self.dimen end)
 end
 
@@ -181,6 +238,8 @@ local ScratchpadPopup = InputContainer:extend{
 
 function ScratchpadPopup:init()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
+    self.dimen = Geom:new{ w = sw, h = sh }
+
     local pw, ph
     if self.mode == "fullscreen" then
         pw, ph = sw - 20, sh - 20
@@ -191,42 +250,53 @@ function ScratchpadPopup:init()
             pw, ph = sw - 24, math.floor(sh * 0.42)
         end
     else
-        pw = math.floor(sw * 0.92)
+        pw = math.floor(sw * 0.94)
         ph = math.floor(sh * 0.36)
     end
 
     local prev_strokes = self.canvas and self.canvas.strokes or {}
     self.canvas = ScratchCanvas:new{
         width = pw - 12,
-        height = ph - 78,
+        height = ph - 88,
         night_mode = self.night_mode,
         strokes = prev_strokes,
         parent_popup = self,
     }
 
+    local btn_pad = Size.padding.small
     local toolbar = HorizontalGroup:new{
         Button:new{
             text = _("Pen/Erase"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function()
                 self.canvas.eraser_mode = not self.canvas.eraser_mode
             end,
         },
         Button:new{
             text = _("Size"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function()
                 self.canvas.pen_width = (self.canvas.pen_width % 8) + 2
             end,
         },
         Button:new{
             text = _("Undo"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function() self.canvas:undo() end,
         },
         Button:new{
             text = _("Clear"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function() self.canvas:clear() end,
         },
         Button:new{
             text = _("Save"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function()
                 local ok, path = self.canvas:savePng(self.card_id)
                 UIManager:show(InfoMessage:new{
@@ -237,14 +307,20 @@ function ScratchpadPopup:init()
         },
         Button:new{
             text = _("InkAway"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function() self:openFullInkAway() end,
         },
         Button:new{
             text = _("Mode"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function() self:cycleMode() end,
         },
         Button:new{
             text = _("X"),
+            padding_h = btn_pad,
+            show_parent = self,
             callback = function()
                 UIManager:close(self)
                 if self.on_close then self.on_close() end
@@ -275,6 +351,38 @@ function ScratchpadPopup:init()
             box,
         }
     end
+
+    if Device.input and Device.input.registerStylusCallback then
+        Device.input:registerStylusCallback(function(inp, slot)
+            if not self.canvas then return false end
+            if not slot.id or slot.id == -1 then
+                if self.canvas.active_stroke then
+                    self.canvas:endStroke()
+                    return true
+                end
+                return false
+            end
+            if not slot.x or not slot.y then return false end
+            local is_eraser = (slot.tool == inp.TOOL_TYPE_ERASER)
+            if self.canvas.active_stroke then
+                self.canvas:moveStroke(slot.x, slot.y, nil)
+                return true
+            elseif self.canvas:containsPoint(slot.x, slot.y) then
+                self.canvas:beginStroke(slot.x, slot.y, nil, is_eraser)
+                return true
+            end
+            return false
+        end)
+    end
+end
+
+function ScratchpadPopup:onCloseWidget()
+    if self.canvas then
+        self.canvas:endStroke()
+    end
+    if Device.input and Device.input.unregisterStylusCallback then
+        Device.input:unregisterStylusCallback()
+    end
 end
 
 function ScratchpadPopup:cycleMode()
@@ -282,7 +390,7 @@ function ScratchpadPopup:cycleMode()
     self.mode = next_mode[self.mode] or "floating"
     UIManager:close(self)
     self:init()
-    UIManager:show(self)
+    UIManager:show(self, "ui")
 end
 
 function ScratchpadPopup:openFullInkAway()
