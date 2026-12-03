@@ -7,17 +7,23 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anki::backend::{init_backend, Backend};
 use anki::card::CardId;
 use anki::collection::{Collection, CollectionBuilder};
 use anki::decks::DeckId;
 use anki::scheduler::answering::{CardAnswer, Rating};
-use anki::template::RenderedNode;
+use anki::services::{BackendCollectionService, BackendSyncService};
 use anki::timestamp::TimestampMillis;
+use anki_proto::collection::{CloseCollectionRequest, OpenCollectionRequest};
+use anki_proto::decks::DeckTreeNode;
+use anki_proto::scheduler::bury_or_suspend_cards_request::Mode as BuryOrSuspendMode;
+use anki_proto::sync::{SyncAuth, SyncCollectionRequest, SyncLoginRequest};
 
 const SOCK_PATH: &str = "/tmp/ankink-bridge.sock";
 
 struct AppState {
     col: Option<Collection>,
+    backend: Option<Backend>,
     data_dir: PathBuf,
 }
 
@@ -49,6 +55,14 @@ fn ensure_collection(state: &mut AppState) -> Result<&mut Collection> {
     Ok(state.col.as_mut().unwrap())
 }
 
+fn ensure_backend(state: &mut AppState) -> Result<&Backend> {
+    if state.backend.is_none() {
+        let backend = init_backend(&[]).map_err(|e| anyhow!(e))?;
+        state.backend = Some(backend);
+    }
+    Ok(state.backend.as_ref().unwrap())
+}
+
 fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> Result<Value> {
     let mut guard = state.lock().unwrap();
     match method {
@@ -58,7 +72,7 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
             let col = ensure_collection(&mut guard)?;
             let tree = col.deck_tree(None)?;
             let mut out = Vec::new();
-            fn walk(node: &anki_proto::decks::DeckTreeNode, out: &mut Vec<Value>) {
+            fn walk(node: &DeckTreeNode, out: &mut Vec<Value>) {
                 out.push(serde_json::json!({
                     "id": node.deck_id,
                     "name": node.name,
@@ -88,14 +102,15 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
             let mut queue = col.get_queued_cards(1, false)?;
             if let Some(queued) = queue.cards.pop() {
                 let card = queued.card;
-                let rendered = col.render_card(&card)?;
+                let rendered = col.render_existing_card(card.id, false, false)?;
+                let labels = col.describe_next_states(&queued.states)?;
                 let media_dir = data_dir.join("collection.media");
                 Ok(serde_json::json!({
                     "has_card": true,
                     "card_id": card.id.0,
                     "note_id": card.note_id.0,
-                    "front_html": rendered.question_html,
-                    "back_html": rendered.answer_html,
+                    "front_html": rendered.question().into_owned(),
+                    "back_html": rendered.answer().into_owned(),
                     "css": rendered.css,
                     "media_dir": media_dir.to_string_lossy(),
                     "counts": {
@@ -104,10 +119,10 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
                         "review": queue.review_count,
                     },
                     "intervals": {
-                        "again": queued.next_states.again_label,
-                        "hard": queued.next_states.hard_label,
-                        "good": queued.next_states.good_label,
-                        "easy": queued.next_states.easy_label,
+                        "again": labels.first().cloned().unwrap_or_default(),
+                        "hard": labels.get(1).cloned().unwrap_or_default(),
+                        "good": labels.get(2).cloned().unwrap_or_default(),
+                        "easy": labels.get(3).cloned().unwrap_or_default(),
                     }
                 }))
             } else {
@@ -128,14 +143,31 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
                 _ => Rating::Good,
             };
             let col = ensure_collection(&mut guard)?;
-            col.answer_card_with_rating(CardId(card_id), rating)?;
+            let cid = CardId(card_id);
+            let states = col.get_scheduling_states(cid)?;
+            let new_state = match rating {
+                Rating::Again => states.again,
+                Rating::Hard => states.hard,
+                Rating::Good => states.good,
+                Rating::Easy => states.easy,
+            };
+            col.answer_card(&mut CardAnswer {
+                card_id: cid,
+                current_state: states.current,
+                new_state,
+                rating,
+                answered_at: TimestampMillis::now(),
+                milliseconds_taken: 0,
+                custom_data: None,
+                from_queue: false,
+            })?;
             Ok(serde_json::json!({ "answered": true }))
         }
 
         "undo" => {
             let col = ensure_collection(&mut guard)?;
             let undone = col.undo()?;
-            Ok(serde_json::json!({ "undone": undone.operation }))
+            Ok(serde_json::json!({ "undone": format!("{:?}", undone.output.undone_op) }))
         }
 
         "bury_card" => {
@@ -143,18 +175,23 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
                 .as_i64()
                 .ok_or_else(|| anyhow!("missing card_id"))?;
             let col = ensure_collection(&mut guard)?;
-            col.bury_cards(&[CardId(card_id)])?;
+            col.bury_or_suspend_cards(&[CardId(card_id)], BuryOrSuspendMode::BuryUser)?;
             Ok(serde_json::json!({ "buried": true }))
         }
 
         "sync_login" => {
-            let user = params["username"].as_str().unwrap_or("");
-            let pass = params["password"].as_str().unwrap_or("");
+            let user = params["username"].as_str().unwrap_or("").to_string();
+            let pass = params["password"].as_str().unwrap_or("").to_string();
             let endpoint = params["endpoint"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty());
-            let col = ensure_collection(&mut guard)?;
-            let auth = col.sync_login(user, pass, endpoint)?;
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let backend = ensure_backend(&mut guard)?;
+            let auth = backend.sync_login(SyncLoginRequest {
+                username: user,
+                password: pass,
+                endpoint,
+            })?;
             Ok(serde_json::json!({
                 "hkey": auth.hkey,
                 "endpoint": auth.endpoint
@@ -164,15 +201,40 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         "sync_collection" => {
             let hkey = params["hkey"]
                 .as_str()
-                .ok_or_else(|| anyhow!("missing hkey"))?;
+                .ok_or_else(|| anyhow!("missing hkey"))?
+                .to_string();
             let endpoint = params["endpoint"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty());
-            let col = ensure_collection(&mut guard)?;
-            let res = col.sync_collection(hkey, endpoint)?;
-            let media_dir = guard.data_dir.join("collection.media");
-            col.sync_media(&media_dir, hkey, endpoint)?;
-            Ok(serde_json::json!({ "required": format!("{:?}", res.required) }))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let data_dir = guard.data_dir.clone();
+            // Drop local Collection handle before Backend opens it
+            guard.col = None;
+            let backend = ensure_backend(&mut guard)?;
+            fs::create_dir_all(&data_dir)?;
+            let col_path = data_dir.join("collection.anki2");
+            let media_dir = data_dir.join("collection.media");
+            let media_db = data_dir.join("collection.media.db2");
+            backend.open_collection(OpenCollectionRequest {
+                collection_path: col_path.to_string_lossy().into_owned(),
+                media_folder_path: media_dir.to_string_lossy().into_owned(),
+                media_db_path: media_db.to_string_lossy().into_owned(),
+                ..Default::default()
+            })?;
+            let sync_res = backend.sync_collection(SyncCollectionRequest {
+                auth: Some(SyncAuth {
+                    hkey,
+                    endpoint,
+                    io_timeout_secs: None,
+                }),
+                sync_media: true,
+            });
+            let _ = backend.close_collection(CloseCollectionRequest {
+                downgrade_to_schema11: false,
+                ..Default::default()
+            });
+            let res = sync_res?;
+            Ok(serde_json::json!({ "required": format!("{:?}", res.required()) }))
         }
 
         _ => Err(anyhow!("unknown method: {}", method)),
@@ -235,6 +297,7 @@ fn main() -> Result<()> {
     let listener = UnixListener::bind(SOCK_PATH)?;
     let state = Arc::new(Mutex::new(AppState {
         col: None,
+        backend: None,
         data_dir,
     }));
 
