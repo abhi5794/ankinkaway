@@ -49,7 +49,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.99.0"
-          targets: armv7-unknown-linux-gnueabihf
+          targets: armv7-unknown-linux-musleabihf
 
       - name: Install cargo-zigbuild
         run: cargo install --locked cargo-zigbuild
@@ -69,7 +69,7 @@ jobs:
           PROTOC_BINARY: /usr/local/bin/protoc
         run: |
           cd ankink-bridge
-          cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.28
+          cargo zigbuild --release --target armv7-unknown-linux-musleabihf
 
       - name: Syntax-check KOReader Lua plugin files
         run: |
@@ -82,7 +82,7 @@ jobs:
         run: |
           mkdir -p dist/ankinkaway.koplugin/bin
           cp -r ankinkaway.koplugin/* dist/ankinkaway.koplugin/
-          cp ankink-bridge/target/armv7-unknown-linux-gnueabihf/release/ankink-bridge \
+          cp ankink-bridge/target/armv7-unknown-linux-musleabihf/release/ankink-bridge \
              dist/ankinkaway.koplugin/bin/ankink-bridge
           chmod +x dist/ankinkaway.koplugin/bin/ankink-bridge
           cp README.md dist/README.md
