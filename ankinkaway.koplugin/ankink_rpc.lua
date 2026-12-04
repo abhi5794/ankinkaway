@@ -32,12 +32,12 @@ function RPC:ensureDaemon(plugin_dir)
     return false, last_err
 end
 
-function RPC:call(method, params)
+function RPC:call(method, params, timeout)
     local client, cerr = socket.tcp()
     if not client then
         return nil, cerr or "LuaSocket tcp unavailable"
     end
-    client:settimeout(30)
+    client:settimeout(timeout or 30)
     local ok, err = client:connect(self.host, self.port)
     if not ok then
         client:close()
