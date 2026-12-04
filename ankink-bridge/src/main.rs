@@ -87,6 +87,13 @@ fn collect_decks(col: &mut Collection) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Ids can arrive as ints, floats (Lua numbers) or strings depending on the JSON encoder.
+fn param_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> Result<Value> {
     let mut guard = state.lock().unwrap();
     match method {
@@ -100,9 +107,11 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         }
 
         "select_deck" => {
-            let deck_id = params["deck_id"].as_i64().unwrap_or(1);
+            let deck_id = param_i64(&params["deck_id"])
+                .ok_or_else(|| anyhow!("missing or invalid deck_id: {}", params["deck_id"]))?;
             let col = ensure_collection(&mut guard)?;
             col.set_current_deck(DeckId(deck_id))?;
+            eprintln!("select_deck: {}", deck_id);
             Ok(serde_json::json!({ "deck_id": deck_id }))
         }
 
@@ -141,10 +150,9 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         }
 
         "answer_card" => {
-            let card_id = params["card_id"]
-                .as_i64()
+            let card_id = param_i64(&params["card_id"])
                 .ok_or_else(|| anyhow!("missing card_id"))?;
-            let ease = params["ease"].as_u64().unwrap_or(3);
+            let ease = param_i64(&params["ease"]).unwrap_or(3);
             let rating = match ease {
                 1 => Rating::Again,
                 2 => Rating::Hard,
@@ -181,8 +189,7 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         }
 
         "bury_card" => {
-            let card_id = params["card_id"]
-                .as_i64()
+            let card_id = param_i64(&params["card_id"])
                 .ok_or_else(|| anyhow!("missing card_id"))?;
             let col = ensure_collection(&mut guard)?;
             col.bury_or_suspend_cards(&[CardId(card_id)], BuryOrSuspendMode::BuryUser)?;
