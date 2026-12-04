@@ -1,4 +1,3 @@
-local ConfirmBox = require("ui/widget/confirmbox")
 local NetworkMgr = require("ui/network/manager")
 local InfoMessage = require("ui/widget/infomessage")
 local Menu = require("ui/widget/menu")
@@ -16,10 +15,6 @@ local AnkInkAway = WidgetContainer:extend{
     name = "ankinkaway",
     is_doc_only = false,
 }
-
-local function nonEmpty(s)
-    return (type(s) == "string" and s ~= "") and s or nil
-end
 
 local function readAnkiIni(paths)
     for _, path in ipairs(paths) do
@@ -78,29 +73,17 @@ function AnkInkAway:ensureReady()
 end
 
 function AnkInkAway:openDeckList()
-    if not self:ensureReady() then return 0 end
+    if not self:ensureReady() then return end
     local res, err = RPC:call("list_decks")
     if not res then
         UIManager:show(InfoMessage:new{ text = _("Failed to load decks: ") .. tostring(err) })
-        return 0
+        return
     end
 
     local items = {
         {
             text = _("Sync with AnkiWeb"),
-            callback = function() self:syncWithAnkiWeb(false) end,
-        },
-        {
-            text = _("Force Download from AnkiWeb"),
-            callback = function()
-                UIManager:show(ConfirmBox:new{
-                    text = _("Overwrite local Anki data with AnkiWeb collection?"),
-                    ok_text = _("Download"),
-                    ok_callback = function()
-                        self:syncWithAnkiWeb(true)
-                    end,
-                })
-            end,
+            callback = function() self:syncWithAnkiWeb() end,
         },
         {
             text = _("Reset AnkiWeb Login"),
@@ -113,28 +96,28 @@ function AnkInkAway:openDeckList()
         },
     }
 
-    local deck_count = 0
     for _, d in ipairs(res.decks or {}) do
-        if (d.id or 0) ~= 0 and d.name and d.name ~= "" then
-            deck_count = deck_count + 1
-            local indent = string.rep("  ", math.max(0, (d.level or 1) - 1))
-            table.insert(items, {
-                text = string.format(
-                    "%s%s  (N:%d L:%d R:%d)",
-                    indent, d.name, d.new_count or 0, d.learn_count or 0, d.review_count or 0
-                ),
-                callback = function()
-                    RPC:call("select_deck", { deck_id = d.id })
-                    if self.deck_menu then UIManager:close(self.deck_menu) end
-                    self:startReview()
-                end,
-            })
-        end
+      if d.id ~= 0 then
+        local indent = string.rep("  ", math.max(0, (d.level or 1) - 1))
+        table.insert(items, {
+            text = string.format(
+                "%s%s  (N:%d L:%d R:%d)",
+                indent, d.name, d.new_count or 0, d.learn_count or 0, d.review_count or 0
+            ),
+            callback = function()
+                RPC:call("select_deck", { deck_id = d.id })
+                if self.deck_menu then UIManager:close(self.deck_menu) end
+                self:startReview()
+            end,
+        })
+      end
     end
 
-    if self.deck_menu then
-        UIManager:close(self.deck_menu)
-        self.deck_menu = nil
+    if #items == 2 then
+        table.insert(items, {
+            text = _("(no decks found - tap Sync with AnkiWeb)"),
+            callback = function() self:syncWithAnkiWeb() end,
+        })
     end
 
     self.deck_menu = Menu:new{
@@ -144,57 +127,16 @@ function AnkInkAway:openDeckList()
         height = Screen:getHeight(),
     }
     UIManager:show(self.deck_menu)
-    return deck_count
 end
 
-function AnkInkAway:syncWithAnkiWeb(force_download)
-    if NetworkMgr:willRerunWhenOnline(function() self:syncWithAnkiWeb(force_download) end) then
+function AnkInkAway:syncWithAnkiWeb()
+    if NetworkMgr:willRerunWhenOnline(function() self:syncWithAnkiWeb() end) then
         return
     end
-    self:_doSyncWithAnkiWeb(force_download)
+    self:_doSyncWithAnkiWeb()
 end
 
-function AnkInkAway:_runSyncAndRefresh(force_download)
-    local method = force_download and "full_download" or "sync_collection"
-    local sync_res, err = RPC:call(method, {
-        hkey = self.settings.hkey,
-        endpoint = nonEmpty(self.settings.endpoint),
-        force_download = force_download or false,
-    })
-
-    -- Fallback if running an older ankink-bridge binary without "full_download"
-    if err and force_download and tostring(err):find("unknown method", 1, true) then
-        sync_res, err = RPC:call("sync_collection", {
-            hkey = self.settings.hkey,
-            endpoint = nonEmpty(self.settings.endpoint),
-            force_download = true,
-        })
-    end
-
-    if not err and sync_res then
-        local new_ep = nonEmpty(sync_res.new_endpoint) or nonEmpty(sync_res.endpoint)
-        if new_ep then
-            self.settings.endpoint = new_ep
-            G_reader_settings:saveSetting("ankinkaway", self.settings)
-        end
-    end
-
-    local deck_count = 0
-    if not err then
-        deck_count = self:openDeckList()
-    end
-
-    local status_str = (sync_res and sync_res.required) and tostring(sync_res.required) or "ok"
-    local msg
-    if err then
-        msg = _("Sync error: ") .. tostring(err)
-    else
-        msg = string.format(_("Sync complete! (%s, decks: %d)"), status_str, deck_count)
-    end
-    UIManager:show(InfoMessage:new{ text = msg })
-end
-
-function AnkInkAway:_doSyncWithAnkiWeb(force_download)
+function AnkInkAway:_doSyncWithAnkiWeb()
     if not self.settings.hkey then
         local ini = readAnkiIni({
             "/mnt/us/anki_data/ankiweb.ini",
@@ -204,20 +146,20 @@ function AnkInkAway:_doSyncWithAnkiWeb(force_download)
             local auth, lerr = RPC:call("sync_login", {
                 username = ini.username,
                 password = ini.password,
-                endpoint = nonEmpty(ini.endpoint),
+                endpoint = ini.endpoint,
             })
             if not auth then
                 UIManager:show(InfoMessage:new{ text = _("Login failed: ") .. tostring(lerr) })
                 return
             end
             self.settings.hkey = auth.hkey
-            self.settings.endpoint = nonEmpty(auth.endpoint) or nonEmpty(ini.endpoint)
+            self.settings.endpoint = auth.endpoint or ini.endpoint
             G_reader_settings:saveSetting("ankinkaway", self.settings)
         end
     end
 
     if self.settings.hkey then
-        self:_runSyncAndRefresh(force_download)
+        self:_runSync()
         return
     end
 
@@ -239,7 +181,7 @@ function AnkInkAway:_doSyncWithAnkiWeb(force_download)
                 callback = function()
                     local fields = dlg:getFields()
                     UIManager:close(dlg)
-                    local endpoint = nonEmpty(fields[3])
+                    local endpoint = (fields[3] and fields[3] ~= "") and fields[3] or nil
                     local auth, lerr = RPC:call("sync_login", {
                         username = fields[1],
                         password = fields[2],
@@ -250,15 +192,40 @@ function AnkInkAway:_doSyncWithAnkiWeb(force_download)
                         return
                     end
                     self.settings.hkey = auth.hkey
-                    self.settings.endpoint = nonEmpty(auth.endpoint) or endpoint
+                    self.settings.endpoint = auth.endpoint or endpoint
                     G_reader_settings:saveSetting("ankinkaway", self.settings)
-                    self:_runSyncAndRefresh(force_download)
+                    self:_runSync()
                 end,
             },
         }},
     }
     UIManager:show(dlg)
     dlg:onShowKeyboard()
+end
+
+function AnkInkAway:_runSync()
+    UIManager:show(InfoMessage:new{ text = _("Syncing with AnkiWeb..."), timeout = 1 })
+    UIManager:forceRePaint()
+    local res, err = RPC:call("sync_collection", {
+        hkey = self.settings.hkey,
+        endpoint = self.settings.endpoint,
+    })
+    if err then
+        UIManager:show(InfoMessage:new{ text = _("Sync error: ") .. tostring(err) })
+        return
+    end
+    res = res or {}
+    local msg = string.format(
+        _("Sync complete (%s).\n%d deck(s), collection %d KB."),
+        tostring(res.required or "?"), res.deck_count or -1,
+        math.floor((res.collection_bytes or 0) / 1024)
+    )
+    if (res.deck_count or 0) <= 0 then
+        msg = msg .. _("\nNo decks came down. Check the account/password and see /tmp/ankink-bridge.log.")
+    end
+    if self.deck_menu then UIManager:close(self.deck_menu) end
+    self:openDeckList()
+    UIManager:show(InfoMessage:new{ text = msg })
 end
 
 function AnkInkAway:startReview()
