@@ -16,6 +16,10 @@ local AnkInkAway = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local function nonEmpty(s)
+    return (type(s) == "string" and s ~= "") and s or nil
+end
+
 local function readAnkiIni(paths)
     for _, path in ipairs(paths) do
         if path then
@@ -111,6 +115,11 @@ function AnkInkAway:openDeckList()
         })
     end
 
+    if self.deck_menu then
+        UIManager:close(self.deck_menu)
+        self.deck_menu = nil
+    end
+
     self.deck_menu = Menu:new{
         title = _("AnkInkAway Decks"),
         item_table = items,
@@ -127,6 +136,50 @@ function AnkInkAway:syncWithAnkiWeb()
     self:_doSyncWithAnkiWeb()
 end
 
+function AnkInkAway:_runSyncAndRefresh()
+    local sync_res, err = RPC:call("sync_collection", {
+        hkey = self.settings.hkey,
+        endpoint = nonEmpty(self.settings.endpoint),
+    })
+
+    if not err and sync_res then
+        local new_ep = nonEmpty(sync_res.new_endpoint) or nonEmpty(sync_res.endpoint)
+        if new_ep then
+            self.settings.endpoint = new_ep
+            G_reader_settings:saveSetting("ankinkaway", self.settings)
+        end
+
+        local req = sync_res.required or sync_res.status
+        if sync_res.full_sync_required or req == "full_download" or req == "full_sync" or req == "FullSync" then
+            local dl_res, dl_err = RPC:call("full_download", {
+                hkey = self.settings.hkey,
+                endpoint = nonEmpty(self.settings.endpoint),
+            })
+            if dl_err then
+                err = dl_err
+            else
+                sync_res = dl_res
+            end
+        end
+    end
+
+    if not err then
+        -- Refresh deck list BEFORE showing InfoMessage so the menu doesn't cover the popup
+        self:openDeckList()
+    end
+
+    local msg
+    if err then
+        msg = _("Sync error: ") .. tostring(err)
+    elseif sync_res and sync_res.message and sync_res.message ~= "" then
+        msg = tostring(sync_res.message)
+    else
+        msg = _("Sync complete!")
+    end
+
+    UIManager:show(InfoMessage:new{ text = msg })
+end
+
 function AnkInkAway:_doSyncWithAnkiWeb()
     if not self.settings.hkey then
         local ini = readAnkiIni({
@@ -137,30 +190,20 @@ function AnkInkAway:_doSyncWithAnkiWeb()
             local auth, lerr = RPC:call("sync_login", {
                 username = ini.username,
                 password = ini.password,
-                endpoint = ini.endpoint,
+                endpoint = nonEmpty(ini.endpoint),
             })
             if not auth then
                 UIManager:show(InfoMessage:new{ text = _("Login failed: ") .. tostring(lerr) })
                 return
             end
             self.settings.hkey = auth.hkey
-            self.settings.endpoint = auth.endpoint or ini.endpoint
+            self.settings.endpoint = nonEmpty(auth.endpoint) or nonEmpty(ini.endpoint)
             G_reader_settings:saveSetting("ankinkaway", self.settings)
         end
     end
 
     if self.settings.hkey then
-        local sync_res, err = RPC:call("sync_collection", {
-            hkey = self.settings.hkey,
-            endpoint = self.settings.endpoint,
-        })
-        UIManager:show(InfoMessage:new{
-            text = err and (_("Sync error: ") .. tostring(err)) or _("Sync complete!"),
-        })
-        if not err and self.deck_menu then
-            UIManager:close(self.deck_menu)
-            self:openDeckList()
-        end
+        self:_runSyncAndRefresh()
         return
     end
 
@@ -182,7 +225,7 @@ function AnkInkAway:_doSyncWithAnkiWeb()
                 callback = function()
                     local fields = dlg:getFields()
                     UIManager:close(dlg)
-                    local endpoint = (fields[3] and fields[3] ~= "") and fields[3] or nil
+                    local endpoint = nonEmpty(fields[3])
                     local auth, lerr = RPC:call("sync_login", {
                         username = fields[1],
                         password = fields[2],
@@ -193,17 +236,9 @@ function AnkInkAway:_doSyncWithAnkiWeb()
                         return
                     end
                     self.settings.hkey = auth.hkey
-                    self.settings.endpoint = auth.endpoint or endpoint
+                    self.settings.endpoint = nonEmpty(auth.endpoint) or endpoint
                     G_reader_settings:saveSetting("ankinkaway", self.settings)
-                    local sync_res2, serr = RPC:call("sync_collection", {
-                        hkey = self.settings.hkey,
-                        endpoint = self.settings.endpoint,
-                    })
-                    UIManager:show(InfoMessage:new{
-                        text = serr and (_("Sync error: ") .. tostring(serr)) or _("Sync complete!"),
-                    })
-                    if self.deck_menu then UIManager:close(self.deck_menu) end
-                    self:openDeckList()
+                    self:_runSyncAndRefresh()
                 end,
             },
         }},
