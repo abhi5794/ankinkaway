@@ -50,7 +50,8 @@ local hook_installed = false
 -- Pen activity tracking. Used to reject palm/finger touches while the pen is near the screen.
 local socket = require("socket")
 local PEN_HOLD_MS = 800 -- keep rejecting touches this long after the pen last reported anything
-local pen = { last_ms = 0, seen = 0, dropped = 0, fd_seen = false, stylus_cb = 0 }
+local pen = { last_ms = 0, seen = 0, dropped = 0, fd_seen = false, stylus_cb = 0,
+    tool = nil, erasers = 0, last_slot_tool = nil }
 
 local function now_ms()
     return math.floor(socket.gettime() * 1000)
@@ -79,6 +80,11 @@ local function installScribeInputHook()
         if fd then pen.fd_seen = true end
 
         -- Pen proximity, detected from event codes alone (does not rely on ev.fd existing).
+        if ev.type == C.EV_KEY and ev.code == C.BTN_TOOL_PEN then
+            if ev.value ~= 0 then pen.tool = "pen" elseif pen.tool == "pen" then pen.tool = nil end
+        elseif ev.type == C.EV_KEY and ev.code == C.BTN_TOOL_RUBBER then
+            if ev.value ~= 0 then pen.tool = "rubber" elseif pen.tool == "rubber" then pen.tool = nil end
+        end
         if (ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER))
             or (ev.type == C.EV_ABS and ev.code == C.ABS_DISTANCE) then
             markPen()
@@ -276,6 +282,7 @@ function ScratchCanvas:makeLocalPoint(lx, ly, pressure)
 end
 
 function ScratchCanvas:beginStroke(sx, sy, pressure, force_eraser)
+    if force_eraser then pen.erasers = pen.erasers + 1 end
     self.last_pt = nil
     self.raw_last_pt = nil
     self.jump_streak = 0
@@ -440,6 +447,7 @@ function ScratchpadPopup:init()
 
     local prev_strokes = self.canvas and self.canvas.strokes or {}
     local prev_touch = self.canvas and self.canvas.allow_touch
+    local prev_eraser = self.canvas and self.canvas.eraser_mode or false
     self.canvas = ScratchCanvas:new{
         width = pw - 12,
         height = ph - 88,
@@ -447,6 +455,7 @@ function ScratchpadPopup:init()
         strokes = prev_strokes,
         allow_touch = (prev_touch ~= nil) and prev_touch or (not has_stylus_api),
         parent_popup = self,
+        eraser_mode = prev_eraser,
     }
 
     local btn_pad = Size.padding.small
@@ -462,15 +471,20 @@ function ScratchpadPopup:init()
         end,
     }
 
+    local pen_btn
+    pen_btn = Button:new{
+        text = self.canvas.eraser_mode and _("Mode:Erase") or _("Mode:Pen"),
+        padding_h = btn_pad,
+        show_parent = self,
+        callback = function()
+            self.canvas.eraser_mode = not self.canvas.eraser_mode
+            pen_btn:setText(self.canvas.eraser_mode and _("Mode:Erase") or _("Mode:Pen"), pen_btn.width)
+            UIManager:setDirty(self, "ui")
+        end,
+    }
+
     local toolbar = HorizontalGroup:new{
-        Button:new{
-            text = _("Pen/Erase"),
-            padding_h = btn_pad,
-            show_parent = self,
-            callback = function()
-                self.canvas.eraser_mode = not self.canvas.eraser_mode
-            end,
-        },
+        pen_btn,
         Button:new{
             text = _("Size"),
             padding_h = btn_pad,
@@ -517,9 +531,10 @@ function ScratchpadPopup:init()
             callback = function()
                 UIManager:show(InfoMessage:new{
                     text = string.format(
-                        "stylus API: %s\nevent hook: %s\nev.fd available: %s\npen events: %d\nstylus callbacks: %d\ntouch events dropped: %d",
+                        "stylus API: %s\nevent hook: %s\nev.fd available: %s\npen events: %d\nstylus callbacks: %d\ntouch events dropped: %d\neraser strokes: %d\nlast slot.tool: %s\nBTN tool: %s",
                         tostring(has_stylus_api), tostring(hook_installed), tostring(pen.fd_seen),
-                        pen.seen, pen.stylus_cb, pen.dropped
+                        pen.seen, pen.stylus_cb, pen.dropped,
+                        pen.erasers, tostring(pen.last_slot_tool), tostring(pen.tool)
                     ),
                 })
             end,
@@ -583,7 +598,17 @@ function ScratchpadPopup:init()
                 return false
             end
             if not slot.x or not slot.y then return false end
-            local is_eraser = (slot.tool == TOOL_TYPE_ERASER)
+            pen.last_slot_tool = slot.tool
+            -- Decide eraser from the explicit BTN_TOOL_RUBBER state when we have it; slot.tool alone
+            -- flickered and turned pen strokes into erase strokes.
+            local is_eraser
+            if pen.tool == "rubber" then
+                is_eraser = true
+            elseif pen.tool == "pen" then
+                is_eraser = false
+            else
+                is_eraser = (slot.tool == TOOL_TYPE_ERASER)
+            end
             if self.canvas.active_stroke then
                 if self.canvas:containsPoint(slot.x, slot.y) then
                     self.canvas:moveStroke(slot.x, slot.y, nil, is_eraser)
