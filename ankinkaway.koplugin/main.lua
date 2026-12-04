@@ -105,7 +105,11 @@ function AnkInkAway:openDeckList()
                 indent, d.name, d.new_count or 0, d.learn_count or 0, d.review_count or 0
             ),
             callback = function()
-                RPC:call("select_deck", { deck_id = d.id })
+                local sel, serr = RPC:call("select_deck", { deck_id = d.id })
+                if not sel then
+                    UIManager:show(InfoMessage:new{ text = _("Could not select deck: ") .. tostring(serr) })
+                    return
+                end
                 if self.deck_menu then UIManager:close(self.deck_menu) end
                 self:startReview()
             end,
@@ -206,10 +210,11 @@ end
 function AnkInkAway:_runSync()
     UIManager:show(InfoMessage:new{ text = _("Syncing with AnkiWeb..."), timeout = 1 })
     UIManager:forceRePaint()
+    -- Full downloads + media can take minutes on the Scribe; the default 30s RPC timeout was too short.
     local res, err = RPC:call("sync_collection", {
         hkey = self.settings.hkey,
         endpoint = self.settings.endpoint,
-    })
+    }, 900)
     if err then
         UIManager:show(InfoMessage:new{ text = _("Sync error: ") .. tostring(err) })
         return
@@ -229,7 +234,10 @@ function AnkInkAway:_runSync()
 end
 
 function AnkInkAway:startReview()
-    local card = RPC:call("get_next_card")
+    local card, cerr = RPC:call("get_next_card")
+    if not card then
+        UIManager:show(InfoMessage:new{ text = _("Could not load card: ") .. tostring(cerr) })
+    end
     local scratchpad = nil
     local reviewer
 
