@@ -256,6 +256,7 @@ local ScratchpadPopup = InputContainer:extend{
     auto_clear = true,
     card_id = nil,
     on_close = nil,
+    on_outside_gesture = nil,   -- function(ges): taps/swipes outside the box, for the card behind
 }
 
 function ScratchpadPopup:init()
@@ -282,6 +283,11 @@ function ScratchpadPopup:init()
                 and ges.pos.x >= d.x and ges.pos.x < d.x + d.w
                 and ges.pos.y >= d.y and ges.pos.y < d.y + d.h then
                 return false
+            end
+            -- Outside the box: a tap or swipe goes to the review screen underneath (handleEvent
+            -- has already dropped it if the pen is busy or a palm is down); the rest is swallowed.
+            if self.on_outside_gesture and ges and (ges.ges == "tap" or ges.ges == "swipe") then
+                self.on_outside_gesture(ges)
             end
             return true
         end
