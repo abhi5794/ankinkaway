@@ -7,9 +7,23 @@ local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
 
-local RPC = require("ankink_rpc")
-local CardReviewWidget = require("card_view")
-local ScratchpadPopup = require("scratchpad_popup")
+local logger = require("logger")
+
+-- Load our own modules defensively so a failure shows the real error instead of the plugin
+-- silently vanishing ("Error when loading main.lua nil" in the KOReader log).
+local load_errors = {}
+local function safeRequire(name)
+    local ok, mod = pcall(require, name)
+    if ok and mod then return mod end
+    local msg = name .. ": " .. tostring(mod)
+    logger.err("AnkInkAway: failed to load module", msg)
+    table.insert(load_errors, msg)
+    return nil
+end
+
+local RPC = safeRequire("ankink_rpc")
+local CardReviewWidget = safeRequire("card_view")
+local ScratchpadPopup = safeRequire("scratchpad_popup")
 
 local AnkInkAway = WidgetContainer:extend{
     name = "ankinkaway",
@@ -73,6 +87,12 @@ function AnkInkAway:ensureReady()
 end
 
 function AnkInkAway:openDeckList()
+    if #load_errors > 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("AnkInkAway failed to load:\n") .. table.concat(load_errors, "\n"),
+        })
+        return
+    end
     if not self:ensureReady() then return end
     local res, err = RPC:call("list_decks")
     if not res then
@@ -208,13 +228,15 @@ function AnkInkAway:_doSyncWithAnkiWeb()
 end
 
 function AnkInkAway:_runSync()
-    UIManager:show(InfoMessage:new{ text = _("Syncing with AnkiWeb..."), timeout = 1 })
+    local busy = InfoMessage:new{ text = _("Syncing with AnkiWeb...\nThis can take a few minutes.") }
+    UIManager:show(busy)
     UIManager:forceRePaint()
     -- Full downloads + media can take minutes on the Scribe; the default 30s RPC timeout was too short.
     local res, err = RPC:call("sync_collection", {
         hkey = self.settings.hkey,
         endpoint = self.settings.endpoint,
     }, 900)
+    UIManager:close(busy)
     if err then
         UIManager:show(InfoMessage:new{ text = _("Sync error: ") .. tostring(err) })
         return
@@ -229,8 +251,14 @@ function AnkInkAway:_runSync()
         msg = msg .. _("\nNo decks came down. Check the account/password and see /tmp/ankink-bridge.log.")
     end
     if self.deck_menu then UIManager:close(self.deck_menu) end
-    self:openDeckList()
-    UIManager:show(InfoMessage:new{ text = msg })
+    self.deck_menu = nil
+    -- Let the closes settle, then redraw once: avoids the stacked/half-redrawn screen.
+    UIManager:nextTick(function()
+        self:openDeckList()
+        UIManager:nextTick(function()
+            UIManager:show(InfoMessage:new{ text = msg, timeout = 4 })
+        end)
+    end)
 end
 
 function AnkInkAway:startReview()

@@ -209,7 +209,7 @@ end
 function CardReviewWidget:refresh()
     UIManager:close(self)
     self:buildUI()
-    UIManager:show(self, "full")
+    UIManager:show(self, "ui")
 end
 
 return CardReviewWidget
