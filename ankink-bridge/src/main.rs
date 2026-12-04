@@ -17,7 +17,10 @@ use anki::timestamp::TimestampMillis;
 use anki_proto::collection::{CloseCollectionRequest, OpenCollectionRequest};
 use anki_proto::decks::DeckTreeNode;
 use anki_proto::scheduler::bury_or_suspend_cards_request::Mode as BuryOrSuspendMode;
-use anki_proto::sync::{SyncAuth, SyncCollectionRequest, SyncLoginRequest};
+use anki_proto::sync::{
+    sync_collection_response::ChangesRequired, FullUploadOrDownloadRequest, SyncAuth,
+    SyncCollectionRequest, SyncLoginRequest,
+};
 
 const LISTEN_ADDR: &str = "127.0.0.1:47321";
 
@@ -63,6 +66,158 @@ fn ensure_backend(state: &mut AppState) -> Result<&Backend> {
     Ok(state.backend.as_ref().unwrap())
 }
 
+fn wait_for_media_sync(backend: &Backend) {
+    // Keep below ankink_rpc.lua's 30s TCP timeout (75 * 200ms = 15s max)
+    for _ in 0..75 {
+        if let Ok(st) = backend.media_sync_status() {
+            if !st.active {
+                break;
+            }
+        } else {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn run_sync(
+    guard: &mut AppState,
+    params: &Value,
+    force_download: bool,
+) -> Result<Value> {
+    let hkey = params["hkey"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing hkey"))?
+        .to_string();
+    let mut endpoint = params["endpoint"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let data_dir = guard.data_dir.clone();
+
+    // Drop local Collection handle before Backend opens/replaces collection.anki2
+    guard.col = None;
+    let backend = ensure_backend(guard)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let col_path = data_dir.join("collection.anki2");
+    let media_dir = data_dir.join("collection.media");
+    let media_db = data_dir.join("collection.media.db2");
+
+    let open_req = || OpenCollectionRequest {
+        collection_path: col_path.to_string_lossy().into_owned(),
+        media_folder_path: media_dir.to_string_lossy().into_owned(),
+        media_db_path: media_db.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    backend.open_collection(open_req())?;
+
+    let sync_res: Result<(String, Option<String>)> = (|| {
+        let res = backend.sync_collection(SyncCollectionRequest {
+            auth: Some(SyncAuth {
+                hkey: hkey.clone(),
+                endpoint: endpoint.clone(),
+                io_timeout_secs: None,
+            }),
+            sync_media: !force_download,
+        })?;
+
+        if let Some(new_ep) = res.new_endpoint.as_ref().filter(|s| !s.trim().is_empty()) {
+            endpoint = Some(new_ep.clone());
+        }
+
+        let req_kind = res.required();
+        eprintln!(
+            "ankink-bridge sync_collection: required={:?} force_download={} endpoint={:?}",
+            req_kind, force_download, endpoint
+        );
+
+        let effective_label = if force_download {
+            "FullDownload".to_string()
+        } else {
+            format!("{:?}", req_kind)
+        };
+
+        if force_download {
+            // Close collection BEFORE full_upload_or_download so rslib can replace collection.anki2 cleanly
+            let _ = backend.close_collection(CloseCollectionRequest {
+                downgrade_to_schema11: false,
+                ..Default::default()
+            });
+            backend.full_upload_or_download(FullUploadOrDownloadRequest {
+                auth: Some(SyncAuth {
+                    hkey: hkey.clone(),
+                    endpoint: endpoint.clone(),
+                    io_timeout_secs: None,
+                }),
+                upload: false,
+                server_usn: Some(res.server_media_usn),
+            })?;
+            backend.open_collection(open_req())?;
+            let _ = backend.sync_collection(SyncCollectionRequest {
+                auth: Some(SyncAuth {
+                    hkey: hkey.clone(),
+                    endpoint: endpoint.clone(),
+                    io_timeout_secs: None,
+                }),
+                sync_media: true,
+            });
+            wait_for_media_sync(backend);
+        } else {
+            match req_kind {
+                ChangesRequired::FullDownload | ChangesRequired::FullUpload => {
+                    let upload = matches!(req_kind, ChangesRequired::FullUpload);
+                    let _ = backend.close_collection(CloseCollectionRequest {
+                        downgrade_to_schema11: false,
+                        ..Default::default()
+                    });
+                    backend.full_upload_or_download(FullUploadOrDownloadRequest {
+                        auth: Some(SyncAuth {
+                            hkey: hkey.clone(),
+                            endpoint: endpoint.clone(),
+                            io_timeout_secs: None,
+                        }),
+                        upload,
+                        server_usn: Some(res.server_media_usn),
+                    })?;
+                    backend.open_collection(open_req())?;
+                    let _ = backend.sync_collection(SyncCollectionRequest {
+                        auth: Some(SyncAuth {
+                            hkey: hkey.clone(),
+                            endpoint: endpoint.clone(),
+                            io_timeout_secs: None,
+                        }),
+                        sync_media: true,
+                    });
+                    wait_for_media_sync(backend);
+                }
+                ChangesRequired::FullSync => {
+                    return Err(anyhow!(
+                        "Full sync required (local and AnkiWeb diverged); use Force Download or delete /mnt/us/anki_data/collection.anki2*"
+                    ));
+                }
+                ChangesRequired::NoChanges | ChangesRequired::NormalSync => {
+                    wait_for_media_sync(backend);
+                }
+            }
+        }
+
+        Ok((effective_label, endpoint))
+    })();
+
+    let _ = backend.close_collection(CloseCollectionRequest {
+        downgrade_to_schema11: false,
+        ..Default::default()
+    });
+
+    let (req_label, final_endpoint) = sync_res?;
+    Ok(serde_json::json!({
+        "required": req_label,
+        "endpoint": final_endpoint,
+    }))
+}
+
 fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> Result<Value> {
     let mut guard = state.lock().unwrap();
     match method {
@@ -73,14 +228,17 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
             let tree = col.deck_tree(None)?;
             let mut out = Vec::new();
             fn walk(node: &DeckTreeNode, out: &mut Vec<Value>) {
-                out.push(serde_json::json!({
-                    "id": node.deck_id,
-                    "name": node.name,
-                    "level": node.level,
-                    "new_count": node.new_count,
-                    "learn_count": node.learn_count,
-                    "review_count": node.review_count,
-                }));
+                // Skip synthetic root node (deck_id == 0, empty name)
+                if node.deck_id != 0 {
+                    out.push(serde_json::json!({
+                        "id": node.deck_id,
+                        "name": node.name,
+                        "level": node.level,
+                        "new_count": node.new_count,
+                        "learn_count": node.learn_count,
+                        "review_count": node.review_count,
+                    }));
+                }
                 for child in &node.children {
                     walk(child, out);
                 }
@@ -199,98 +357,11 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
         }
 
         "sync_collection" => {
-            use anki_proto::sync::{
-                sync_collection_response::ChangesRequired,
-                FullUploadOrDownloadRequest,
-            };
-            let hkey = params["hkey"]
-                .as_str()
-                .ok_or_else(|| anyhow!("missing hkey"))?
-                .to_string();
-            let mut endpoint = params["endpoint"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string);
-            let data_dir = guard.data_dir.clone();
-            // Drop local Collection handle before Backend opens it
-            guard.col = None;
-            let backend = ensure_backend(&mut guard)?;
-            fs::create_dir_all(&data_dir)?;
-            let col_path = data_dir.join("collection.anki2");
-            let media_dir = data_dir.join("collection.media");
-            let media_db = data_dir.join("collection.media.db2");
-            backend.open_collection(OpenCollectionRequest {
-                collection_path: col_path.to_string_lossy().into_owned(),
-                media_folder_path: media_dir.to_string_lossy().into_owned(),
-                media_db_path: media_db.to_string_lossy().into_owned(),
-                ..Default::default()
-            })?;
-            let sync_res: Result<_> = (|| {
-                let res = backend.sync_collection(SyncCollectionRequest {
-                    auth: Some(SyncAuth {
-                        hkey: hkey.clone(),
-                        endpoint: endpoint.clone(),
-                        io_timeout_secs: None,
-                    }),
-                    sync_media: true,
-                })?;
-                if let Some(new_ep) = res.new_endpoint.as_ref().filter(|s| !s.trim().is_empty()) {
-                    endpoint = Some(new_ep.clone());
-                }
-                let req_kind = res.required();
-                match req_kind {
-                    ChangesRequired::FullDownload => {
-                        backend.full_upload_or_download(FullUploadOrDownloadRequest {
-                            auth: Some(SyncAuth {
-                                hkey: hkey.clone(),
-                                endpoint: endpoint.clone(),
-                                io_timeout_secs: None,
-                            }),
-                            upload: false,
-                            server_usn: Some(res.server_media_usn),
-                        })?;
-                    }
-                    ChangesRequired::FullSync => {
-                        return Err(anyhow!(
-                            "Full sync required (local and AnkiWeb collections diverged); delete /mnt/us/anki_data/collection.anki2* to download from AnkiWeb"
-                        ));
-                    }
-                    ChangesRequired::FullUpload => {
-                        backend.full_upload_or_download(FullUploadOrDownloadRequest {
-                            auth: Some(SyncAuth {
-                                hkey: hkey.clone(),
-                                endpoint: endpoint.clone(),
-                                io_timeout_secs: None,
-                            }),
-                            upload: true,
-                            server_usn: Some(res.server_media_usn),
-                        })?;
-                    }
-                    ChangesRequired::NoChanges | ChangesRequired::NormalSync => {}
-                }
-                // Wait briefly for background media sync so close_collection doesn't abort it
-                for _ in 0..300 {
-                    if let Ok(st) = backend.media_sync_status() {
-                        if !st.active {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                Ok((req_kind, endpoint))
-            })();
-            let _ = backend.close_collection(CloseCollectionRequest {
-                downgrade_to_schema11: false,
-                ..Default::default()
-            });
-            let (req_kind, final_endpoint) = sync_res?;
-            Ok(serde_json::json!({
-                "required": format!("{:?}", req_kind),
-                "endpoint": final_endpoint,
-            }))
+            let force_download = params["force_download"].as_bool().unwrap_or(false);
+            run_sync(&mut guard, &params, force_download)
         }
+
+        "full_download" => run_sync(&mut guard, &params, true),
 
         _ => Err(anyhow!("unknown method: {}", method)),
     }
@@ -344,7 +415,6 @@ fn main() -> Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/mnt/us/anki_data"));
-
 
     let listener = TcpListener::bind(LISTEN_ADDR)?;
     let state = Arc::new(Mutex::new(AppState {
