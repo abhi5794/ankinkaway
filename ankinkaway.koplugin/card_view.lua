@@ -191,7 +191,10 @@ function CardReviewWidget:answer(ease)
 end
 
 function CardReviewWidget:loadNextCard()
-    local next_card = self.rpc:call("get_next_card")
+    local next_card, nerr = self.rpc:call("get_next_card")
+    if not next_card then
+        UIManager:show(require("ui/widget/infomessage"):new{ text = _("Could not load card: ") .. tostring(nerr) })
+    end
     self.card = (next_card and next_card.has_card) and next_card or nil
     self.showing_answer = false
     if self.scratchpad then
