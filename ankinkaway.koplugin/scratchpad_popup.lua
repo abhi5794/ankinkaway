@@ -40,7 +40,7 @@ local POPUP_OUTSIDE_GESTURES = {
     "tap", "pan", "pan_release", "swipe", "hold", "hold_pan", "hold_release", "double_tap", "touch",
 }
 
-local MAX_STROKE_JUMP_PX = 120
+local MAX_STROKE_JUMP_PX = 400
 
 local mt_fds = {}
 local pen_fds = {}
@@ -244,11 +244,15 @@ function ScratchCanvas:drawSegment(bb, x1, y1, x2, y2, w, col, ox, oy)
     local dy = y2 - y1
     local steps = math.max(1, math.floor(math.max(math.abs(dx), math.abs(dy))))
     local half = math.floor(w / 2)
-    for s = 0, steps do
+    local stride = math.max(1, half)
+    local s = 0
+    while true do
         local t = s / steps
         local px = math.max(ox, math.min(max_x, math.floor(x1 + dx * t) - half))
         local py = math.max(oy, math.min(max_y, math.floor(y1 + dy * t) - half))
         bb:paintRect(px, py, w, w, col)
+        if s >= steps then break end
+        s = math.min(steps, s + stride)
     end
     local minx = math.max(ox, math.floor(math.min(x1, x2)) - half - 1)
     local miny = math.max(oy, math.floor(math.min(y1, y2)) - half - 1)
@@ -314,7 +318,7 @@ function ScratchCanvas:moveStroke(sx, sy, pressure, force_eraser)
         local dy = math.abs(ly - self.raw_last_pt.y)
         if dx > MAX_STROKE_JUMP_PX or dy > MAX_STROKE_JUMP_PX then
             self.jump_streak = self.jump_streak + 1
-            if self.jump_streak < 3 then
+            if self.jump_streak < 2 then
                 return
             end
             self:beginStroke(sx, sy, pressure, force_eraser)
@@ -330,6 +334,16 @@ function ScratchCanvas:moveStroke(sx, sy, pressure, force_eraser)
 end
 
 function ScratchCanvas:endStroke()
+    local st = self.active_stroke
+    if st and self.raw_last_pt and self.last_pt and #st.pts > 0 then
+        local prev = st.pts[#st.pts]
+        local pt = { x = self.raw_last_pt.x, y = self.raw_last_pt.y, p = prev.p }
+        if math.abs(pt.x - prev.x) >= 1 or math.abs(pt.y - prev.y) >= 1 then
+            table.insert(st.pts, pt)
+            local w = math.max(1, math.floor(st.base_width * (pt.p or 1.0)))
+            self:drawLiveSegment(prev, pt, w, st.eraser)
+        end
+    end
     self.active_stroke = nil
     self.last_pt = nil
     self.raw_last_pt = nil
