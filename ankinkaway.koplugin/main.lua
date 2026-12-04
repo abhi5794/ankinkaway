@@ -3,6 +3,8 @@ local InfoMessage = require("ui/widget/infomessage")
 local Menu = require("ui/widget/menu")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local Screen = require("device").screen
+local ButtonDialog = require("ui/widget/buttondialog")
+local Event = require("ui/event")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
@@ -100,30 +102,25 @@ function AnkInkAway:openDeckList()
         return
     end
 
-    local items = {
-        {
-            text = _("Sync with AnkiWeb"),
-            callback = function() self:syncWithAnkiWeb() end,
-        },
-        {
-            text = _("Reset AnkiWeb Login"),
-            callback = function()
-                self.settings.hkey = nil
-                self.settings.endpoint = nil
-                G_reader_settings:saveSetting("ankinkaway", self.settings)
-                UIManager:show(InfoMessage:new{ text = _("Saved AnkiWeb token cleared.") })
-            end,
-        },
-    }
-
-    for _, d in ipairs(res.decks or {}) do
-      if d.id ~= 0 then
-        local indent = string.rep("  ", math.max(0, (d.level or 1) - 1))
+    local items = {}
+    local hide_empty = self.settings.hide_empty_decks == true
+    local total_due = 0
+    for _i, d in ipairs(res.decks or {}) do
+      local level = math.max(1, d.level or 1)
+      local due = (d.new_count or 0) + (d.learn_count or 0) + (d.review_count or 0)
+      if d.id ~= 0 and level == 1 then total_due = total_due + due end   -- parents already include children
+      if d.id ~= 0 and not (hide_empty and due == 0) then
+        -- nested decks: show only their own name, indented under the parent
+        local name = level > 1 and (d.name:match("([^:]+)$") or d.name) or d.name
+        local counts = {}
+        if (d.new_count or 0) > 0 then counts[#counts + 1] = string.format(_("%d new"), d.new_count) end
+        if (d.learn_count or 0) > 0 then counts[#counts + 1] = string.format(_("%d learn"), d.learn_count) end
+        if (d.review_count or 0) > 0 then counts[#counts + 1] = string.format(_("%d due"), d.review_count) end
         table.insert(items, {
-            text = string.format(
-                "%s%s  (N:%d L:%d R:%d)",
-                indent, d.name, d.new_count or 0, d.learn_count or 0, d.review_count or 0
-            ),
+            text = string.rep("    ", level - 1) .. name,
+            mandatory = #counts > 0 and table.concat(counts, " · ") or "—",
+            bold = due > 0,     -- decks with cards waiting stand out
+            dim = due == 0,     -- empty decks are greyed (still tappable)
             callback = function()
                 local sel, serr = RPC:call("select_deck", { deck_id = d.id })
                 if not sel then
@@ -137,20 +134,65 @@ function AnkInkAway:openDeckList()
       end
     end
 
-    if #items == 2 then
+    if #items == 0 and hide_empty and #(res.decks or {}) > 0 then
         table.insert(items, {
-            text = _("(no decks found - tap Sync with AnkiWeb)"),
+            text = _("Nothing due. Show all decks"),
+            callback = function()
+                self.settings.hide_empty_decks = false
+                G_reader_settings:saveSetting("ankinkaway", self.settings)
+                self:openDeckList()
+            end,
+        })
+    elseif #items == 0 then
+        table.insert(items, {
+            text = _("No decks yet - tap to sync with AnkiWeb"),
             callback = function() self:syncWithAnkiWeb() end,
         })
     end
 
+    if self.deck_menu then UIManager:close(self.deck_menu) end
     self.deck_menu = Menu:new{
-        title = _("AnkInkAway Decks"),
+        title = total_due > 0 and string.format(_("Anki decks · %d to study"), total_due) or _("Anki decks"),
         item_table = items,
+        -- smaller rows so a typical collection fits on one page (KOReader sizes the font to match)
+        items_per_page = self.settings.decks_per_page or 20,
+        is_borderless = true,
+        is_popout = false,
+        title_bar_fm_style = true,
+        -- Sync and login live behind the menu icon at the top left
+        title_bar_left_icon = "appbar.menu",
+        onLeftButtonTap = function() self:openDeckOptions() end,
         width = Screen:getWidth(),
         height = Screen:getHeight(),
     }
     UIManager:show(self.deck_menu)
+end
+
+function AnkInkAway:openDeckOptions()
+    local dlg
+    dlg = ButtonDialog:new{
+        buttons = {
+            {{ text = _("Sync with AnkiWeb"), callback = function()
+                UIManager:close(dlg)
+                self:syncWithAnkiWeb()
+            end }},
+            {{ text = self.settings.hide_empty_decks and _("Show all decks") or _("Hide decks with nothing due"),
+               callback = function()
+                UIManager:close(dlg)
+                self.settings.hide_empty_decks = not self.settings.hide_empty_decks
+                G_reader_settings:saveSetting("ankinkaway", self.settings)
+                self:openDeckList()
+            end }},
+            {{ text = _("Reset AnkiWeb login"), callback = function()
+                UIManager:close(dlg)
+                self.settings.hkey = nil
+                self.settings.endpoint = nil
+                G_reader_settings:saveSetting("ankinkaway", self.settings)
+                UIManager:show(InfoMessage:new{ text = _("Saved AnkiWeb token cleared."), timeout = 2 })
+            end }},
+        },
+    }
+    UIManager:show(dlg)
 end
 
 function AnkInkAway:syncWithAnkiWeb()
@@ -281,6 +323,10 @@ function AnkInkAway:startReview()
                 night_mode = reviewer.night_mode,
                 auto_clear = true,
                 card_id = (reviewer.card and reviewer.card.card_id) or nil,
+                -- taps and swipes on the card above the pad still reach the review screen
+                on_outside_gesture = function(ges)
+                    reviewer:handleEvent(Event:new("Gesture", ges))
+                end,
                 on_close = function()
                     scratchpad._open = false
                     UIManager:setDirty(reviewer, "ui")
@@ -297,9 +343,11 @@ function AnkInkAway:startReview()
         card = (card and card.has_card) and card or nil,
         night_mode = self.settings.night_mode or false,
         font_size = self.settings.font_size or 24,
-        on_settings_changed = function(night, fsize)
+        gestures = self.settings.gestures ~= false,   -- on unless turned off
+        on_settings_changed = function(night, fsize, gestures)
             self.settings.night_mode = night
             self.settings.font_size = fsize
+            self.settings.gestures = gestures
             G_reader_settings:saveSetting("ankinkaway", self.settings)
         end,
         on_toggle_scratchpad = toggle_scratchpad,
