@@ -13,7 +13,6 @@ local Screen = Device.screen
 local Size = require("ui/size")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
-local socket = require("socket")
 local _ = require("gettext")
 
 local ffi = require("ffi")
@@ -24,25 +23,21 @@ local TOOL_TYPE_PEN = 1
 local TOOL_TYPE_ERASER = 2
 local TOOL_TYPE_HIGHLIGHTER = 3
 
-local MT_TOOL_PALM = 2
-local PALM_TOUCH_MAJOR_THRESHOLD = 180
-local PEN_PALM_GRACE_SEC = 0.35
-
 local has_stylus_api = Device.input and Device.input.registerStylusCallback ~= nil
 
 local EXTRA_SWALLOW_GESTURES = {
     "double_tap", "hold", "hold_pan", "hold_release",
-    "two_finger_tap", "two_finger_hold", "two_finger_hold_pan", "two_finger_hold_release",
-    "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
+    "two_finger_tap", "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
     "inward_pan", "outward_pan", "spread", "pinch", "rotate", "multiswipe",
 }
 
--- Swallow multi-finger/palm gestures on the popup overlay without blocking
--- normal single-finger taps on CardReviewWidget above a floating scratchpad.
 local POPUP_SWALLOW_GESTURES = {
-    "two_finger_tap", "two_finger_hold", "two_finger_hold_pan", "two_finger_hold_release",
-    "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
+    "two_finger_tap", "two_finger_pan", "two_finger_pan_release", "two_finger_swipe",
     "inward_pan", "outward_pan", "spread", "pinch", "rotate", "multiswipe",
+}
+
+local POPUP_OUTSIDE_GESTURES = {
+    "tap", "pan", "pan_release", "swipe", "hold", "hold_pan", "hold_release", "double_tap", "touch",
 }
 
 local MAX_STROKE_JUMP_PX = 120
@@ -52,59 +47,22 @@ local pen_fds = {}
 local active_scratchpad = nil
 local hook_installed = false
 
-local pen_in_range = false
-local pen_lifting_frame = false
-local pen_last_seen = -1000
-local mt_driver_slot = 0
-local mt_slot_is_palm = {}
-local saved_prev_stylus_callback = nil
-local has_saved_prev_stylus_callback = false
+-- Pen activity tracking. Used to reject palm/finger touches while the pen is near the screen.
+local socket = require("socket")
+local PEN_HOLD_MS = 800 -- keep rejecting touches this long after the pen last reported anything
+local pen = { last_ms = 0, seen = 0, dropped = 0, fd_seen = false, stylus_cb = 0 }
 
-local function nowSec()
-    return socket.gettime()
+local function now_ms()
+    return math.floor(socket.gettime() * 1000)
 end
 
-local function dropPhantomTouchSlot(inp, slot_idx)
-    if not inp or not inp.ev_slots or slot_idx == inp.pen_slot then
-        return
-    end
-    local s = inp.ev_slots[slot_idx]
-    if s and s.id and s.id ~= -1 and inp.setMtSlot then
-        inp:setMtSlot(slot_idx, "id", -1)
-    end
+local function markPen()
+    pen.last_ms = now_ms()
+    pen.seen = pen.seen + 1
 end
 
-local function dropAllPhantomTouchSlots(inp)
-    if not inp or not inp.ev_slots then
-        return
-    end
-    for slot_idx, _ in pairs(inp.ev_slots) do
-        dropPhantomTouchSlot(inp, slot_idx)
-    end
-end
-
-local function seedOpenedDeviceFds()
-    if not Device.input or not Device.input.opened_devices then
-        return
-    end
-    local touch_fd = Device.touch_dev and Device.input.opened_devices[Device.touch_dev] or nil
-    if touch_fd then
-        mt_fds[touch_fd] = true
-    end
-    local stylus_fd = Device.stylus_dev and Device.input.opened_devices[Device.stylus_dev] or nil
-    if stylus_fd and stylus_fd ~= touch_fd then
-        pen_fds[stylus_fd] = true
-    end
-    for dev_path, fd in pairs(Device.input.opened_devices) do
-        if fd and fd ~= touch_fd and type(dev_path) == "string" then
-            local lower = dev_path:lower()
-            if lower:find("wacom", 1, true)
-                or lower:find("stylus", 1, true)
-                or lower:find("digitizer", 1, true) then
-                pen_fds[fd] = true
-            end
-        end
-    end
+local function penActive()
+    return pen.seen > 0 and (now_ms() - pen.last_ms) < PEN_HOLD_MS
 end
 
 local function installScribeInputHook()
@@ -112,14 +70,33 @@ local function installScribeInputHook()
         return
     end
     hook_installed = true
-    seedOpenedDeviceFds()
-
+    if Device.touch_dev and Device.input.opened_devices and Device.input.opened_devices[Device.touch_dev] then
+        mt_fds[Device.input.opened_devices[Device.touch_dev]] = true
+    end
     Device.input:registerEventAdjustHook(function(inp, ev)
         if not active_scratchpad then return end
         local fd = ev.fd
+        if fd then pen.fd_seen = true end
 
-        -- Only classify pen_fds from pen-exclusive event codes (never ABS_X/ABS_Y/BTN_TOUCH,
-        -- because pt_mt also emits legacy ABS_X/ABS_Y/BTN_TOUCH on Kindle Scribe).
+        -- Pen proximity, detected from event codes alone (does not rely on ev.fd existing).
+        if (ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER))
+            or (ev.type == C.EV_ABS and ev.code == C.ABS_DISTANCE) then
+            markPen()
+        end
+
+        -- Palm rejection: while the pen is active, drop finger contact data. Releases
+        -- (tracking id -1) and slot switches still pass so no touch gets stuck down.
+        if has_stylus_api and penActive() and ev.type == C.EV_ABS and (
+            ev.code == C.ABS_MT_POSITION_X
+            or ev.code == C.ABS_MT_POSITION_Y
+            or ev.code == C.ABS_MT_TOUCH_MAJOR
+            or (ev.code == C.ABS_MT_TRACKING_ID and ev.value ~= -1)
+        ) then
+            ev.type = 0xFF
+            pen.dropped = pen.dropped + 1
+            return
+        end
+
         if fd then
             if ev.type == C.EV_ABS and (
                 ev.code == C.ABS_MT_SLOT
@@ -127,105 +104,32 @@ local function installScribeInputHook()
                 or ev.code == C.ABS_MT_POSITION_X
                 or ev.code == C.ABS_MT_POSITION_Y
                 or ev.code == C.ABS_MT_TOUCH_MAJOR
-                or ev.code == C.ABS_MT_TOOL_TYPE
             ) then
                 mt_fds[fd] = true
                 pen_fds[fd] = nil
-            elseif (ev.type == C.EV_KEY and (
-                ev.code == C.BTN_TOOL_PEN
-                or ev.code == C.BTN_TOOL_RUBBER
-                or ev.code == C.BTN_STYLUS
-                or ev.code == C.BTN_STYLUS2
-            )) or (ev.type == C.EV_ABS and ev.code == C.ABS_DISTANCE) then
-                if not mt_fds[fd] then
-                    pen_fds[fd] = true
-                end
+            elseif (ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER))
+                or (ev.type == C.EV_ABS and ev.code == C.ABS_DISTANCE) then
+                pen_fds[fd] = true
+                mt_fds[fd] = nil
             end
         end
 
-        -- 1. Wacom / Stylus device
-        if fd and pen_fds[fd] then
-            if ev.type == C.EV_SYN then
-                pen_lifting_frame = false
-                return
-            end
-
-            if ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER) then
-                if ev.value ~= 0 then
-                    pen_in_range = true
-                    pen_lifting_frame = false
-                    pen_last_seen = nowSec()
-                    dropAllPhantomTouchSlots(inp)
-                else
-                    pen_in_range = false
-                    pen_lifting_frame = true
-                    pen_last_seen = nowSec()
-                end
-                if inp.setupSlotData and inp.pen_slot then
-                    inp:setupSlotData(inp.pen_slot)
-                end
-            elseif not pen_lifting_frame and (
-                (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH and ev.value ~= 0)
-                or (ev.type == C.EV_ABS and (ev.code == C.ABS_DISTANCE or ev.code == C.ABS_PRESSURE) and ev.value > 0)
-            ) then
-                pen_in_range = true
-                pen_last_seen = nowSec()
-                dropAllPhantomTouchSlots(inp)
-                if inp.setupSlotData and inp.pen_slot then
-                    inp:setupSlotData(inp.pen_slot)
-                end
-            elseif (ev.type == C.EV_ABS and (
-                ev.code == C.ABS_X
-                or ev.code == C.ABS_Y
-                or ev.code == C.ABS_PRESSURE
-                or ev.code == C.ABS_DISTANCE
-            )) or (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH) then
-                if pen_in_range then
-                    pen_last_seen = nowSec()
-                end
-                if inp.setupSlotData and inp.pen_slot then
-                    inp:setupSlotData(inp.pen_slot)
-                end
-            end
-            return
-        end
-
-        -- 2. Capacitive touch panel (pt_mt)
+        -- 1. Strip pt_mt's legacy ABS_X/ABS_Y/BTN_TOUCH so palm never writes into pen_slot (slot 4)
         if fd and mt_fds[fd] then
-            if ev.type == C.EV_SYN then
-                return
-            end
-
-            if ev.type == C.EV_ABS then
-                if ev.code == C.ABS_MT_SLOT then
-                    mt_driver_slot = ev.value
-                elseif ev.code == C.ABS_MT_TRACKING_ID and ev.value == -1 then
-                    mt_slot_is_palm[mt_driver_slot] = nil
-                elseif ev.code == C.ABS_MT_TOOL_TYPE and ev.value >= MT_TOOL_PALM then
-                    mt_slot_is_palm[mt_driver_slot] = true
-                elseif ev.code == C.ABS_MT_TOUCH_MAJOR and ev.value >= PALM_TOUCH_MAJOR_THRESHOLD then
-                    mt_slot_is_palm[mt_driver_slot] = true
-                end
-            end
-
-            -- Always strip pt_mt's legacy ABS_X/ABS_Y/BTN_TOUCH so it never overwrites pen_slot
             if (ev.type == C.EV_ABS and (ev.code == C.ABS_X or ev.code == C.ABS_Y or ev.code == C.ABS_PRESSURE))
                 or (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH) then
                 ev.type = 0xFF
                 return
             end
+        end
 
-            local pen_recent = pen_in_range or ((nowSec() - pen_last_seen) < PEN_PALM_GRACE_SEC)
-            local is_palm = mt_slot_is_palm[mt_driver_slot] == true
-
-            if pen_recent or is_palm then
-                if pen_recent then
-                    dropAllPhantomTouchSlots(inp)
-                else
-                    dropPhantomTouchSlot(inp, mt_driver_slot)
+        -- 2. Keep WacomDigitizer locked to pen_slot even when pt_mt switches cur_slot to 0/1
+        if fd and pen_fds[fd] then
+            if (ev.type == C.EV_ABS and (ev.code == C.ABS_X or ev.code == C.ABS_Y or ev.code == C.ABS_PRESSURE or ev.code == C.ABS_DISTANCE))
+                or (ev.type == C.EV_KEY and ev.code == C.BTN_TOUCH) then
+                if inp.setupSlotData and inp.pen_slot then
+                    inp:setupSlotData(inp.pen_slot)
                 end
-                ev.type = 0xFF
-                return
             end
         end
     end)
@@ -264,11 +168,14 @@ function ScratchCanvas:init()
             GestureRange:new{ ges = "swipe", range = function() return self.dimen end },
         },
     }
+    -- InputContainer dispatches a gesture as an Event named after the ges_events key, so each key
+    -- needs a matching onXxx method; a `handler =` field is ignored (this was why these never swallowed).
     for i, ges_name in ipairs(EXTRA_SWALLOW_GESTURES) do
-        self.ges_events["SwallowPalm" .. i] = {
+        local name = "SwallowPalm" .. i
+        self.ges_events[name] = {
             GestureRange:new{ ges = ges_name, range = function() return self.dimen end },
-            handler = function() return true end,
         }
+        self["on" .. name] = function() return true end
     end
 end
 
@@ -415,8 +322,15 @@ function ScratchCanvas:endStroke()
     self.jump_streak = 0
 end
 
+-- Without the stylus API the pen arrives as plain touch. If we have seen pen proximity events at all,
+-- only accept touch drawing while the pen is actually near; a resting palm then draws nothing.
+function ScratchCanvas:touchGatedByPen()
+    return (not has_stylus_api) and pen.seen > 0 and not penActive()
+end
+
 function ScratchCanvas:onDrawTap(arg, ges)
     if not self.allow_touch then return true end
+    if self:touchGatedByPen() then return true end
     self:endStroke()
     self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     self:endStroke()
@@ -425,6 +339,7 @@ end
 
 function ScratchCanvas:onDrawPan(arg, ges)
     if not self.allow_touch then return true end
+    if self:touchGatedByPen() then return true end
     if not self.active_stroke then
         self:beginStroke(ges.pos.x, ges.pos.y, ges.pressure, ges.tool == "rubber")
     else
@@ -485,10 +400,28 @@ function ScratchpadPopup:init()
 
     self.ges_events = self.ges_events or {}
     for i, ges_name in ipairs(POPUP_SWALLOW_GESTURES) do
-        self.ges_events["SwallowPopupPalm" .. i] = {
+        local name = "SwallowPopupPalm" .. i
+        self.ges_events[name] = {
             GestureRange:new{ ges = ges_name, range = function() return self.dimen end },
-            handler = function() return true end,
         }
+        self["on" .. name] = function() return true end
+    end
+    -- Single-finger gestures outside the popup box are swallowed so a palm cannot hit the card behind it.
+    -- Inside the box we return false and let the toolbar/canvas handle them.
+    for i, ges_name in ipairs(POPUP_OUTSIDE_GESTURES) do
+        local name = "PopupOutside" .. i
+        self.ges_events[name] = {
+            GestureRange:new{ ges = ges_name, range = function() return self.dimen end },
+        }
+        self["on" .. name] = function(_, arg, ges)
+            local d = self.box and self.box.dimen
+            if d and ges and ges.pos and d.x and d.w
+                and ges.pos.x >= d.x and ges.pos.x < d.x + d.w
+                and ges.pos.y >= d.y and ges.pos.y < d.y + d.h then
+                return false
+            end
+            return true
+        end
     end
 
     local pw, ph
@@ -507,14 +440,10 @@ function ScratchpadPopup:init()
 
     local prev_strokes = self.canvas and self.canvas.strokes or {}
     local prev_touch = self.canvas and self.canvas.allow_touch
-    local prev_width = self.canvas and self.canvas.pen_width
-    local prev_eraser = self.canvas and self.canvas.eraser_mode
     self.canvas = ScratchCanvas:new{
         width = pw - 12,
         height = ph - 88,
         night_mode = self.night_mode,
-        pen_width = prev_width or 4,
-        eraser_mode = prev_eraser or false,
         strokes = prev_strokes,
         allow_touch = (prev_touch ~= nil) and prev_touch or (not has_stylus_api),
         parent_popup = self,
@@ -582,6 +511,20 @@ function ScratchpadPopup:init()
             callback = function() self:cycleMode() end,
         },
         Button:new{
+            text = _("?"),
+            padding_h = btn_pad,
+            show_parent = self,
+            callback = function()
+                UIManager:show(InfoMessage:new{
+                    text = string.format(
+                        "stylus API: %s\nevent hook: %s\nev.fd available: %s\npen events: %d\nstylus callbacks: %d\ntouch events dropped: %d",
+                        tostring(has_stylus_api), tostring(hook_installed), tostring(pen.fd_seen),
+                        pen.seen, pen.stylus_cb, pen.dropped
+                    ),
+                })
+            end,
+        },
+        Button:new{
             text = _("X"),
             padding_h = btn_pad,
             show_parent = self,
@@ -604,6 +547,7 @@ function ScratchpadPopup:init()
         },
     }
 
+    self.box = box
     if self.mode == "floating" then
         self[1] = BottomContainer:new{
             dimen = Geom:new{ w = sw, h = sh },
@@ -617,17 +561,9 @@ function ScratchpadPopup:init()
     end
 
     active_scratchpad = self
-    pen_in_range = false
-    pen_lifting_frame = false
-    pen_last_seen = -1000
-    mt_slot_is_palm = {}
     installScribeInputHook()
 
     if has_stylus_api then
-        if not has_saved_prev_stylus_callback then
-            saved_prev_stylus_callback = Device.input.stylus_callback
-            has_saved_prev_stylus_callback = true
-        end
         Device.input:registerStylusCallback(function(inp, slot)
             if not self.canvas then return false end
             local is_pen_tool = (
@@ -635,35 +571,28 @@ function ScratchpadPopup:init()
                 or slot.tool == TOOL_TYPE_ERASER
                 or slot.tool == TOOL_TYPE_HIGHLIGHTER
             )
-            if not is_pen_tool then
-                return false
+            if is_pen_tool then
+                markPen()
+                pen.stylus_cb = pen.stylus_cb + 1
             end
-
-            if not slot.id or slot.id == -1 then
+            if not is_pen_tool or not slot.id or slot.id == -1 then
                 if self.canvas.active_stroke then
                     self.canvas:endStroke()
                     return true
                 end
-                if slot.x and slot.y and self.canvas:containsPoint(slot.x, slot.y) then
-                    return true
-                end
                 return false
             end
-
-            if not slot.x or not slot.y then
-                return false
-            end
-
+            if not slot.x or not slot.y then return false end
             local is_eraser = (slot.tool == TOOL_TYPE_ERASER)
             if self.canvas.active_stroke then
                 if self.canvas:containsPoint(slot.x, slot.y) then
-                    self.canvas:moveStroke(slot.x, slot.y, slot.pressure, is_eraser)
+                    self.canvas:moveStroke(slot.x, slot.y, nil, is_eraser)
                 else
                     self.canvas:endStroke()
                 end
                 return true
             elseif self.canvas:containsPoint(slot.x, slot.y) then
-                self.canvas:beginStroke(slot.x, slot.y, slot.pressure, is_eraser)
+                self.canvas:beginStroke(slot.x, slot.y, nil, is_eraser)
                 return true
             end
             return false
@@ -673,26 +602,11 @@ end
 
 function ScratchpadPopup:onCloseWidget()
     active_scratchpad = nil
-    pen_in_range = false
-    pen_lifting_frame = false
-    pen_last_seen = -1000
-    mt_slot_is_palm = {}
-    dropAllPhantomTouchSlots(Device.input)
     if self.canvas then
         self.canvas:endStroke()
     end
-    if not self._cycling_mode and Device.input then
-        if has_saved_prev_stylus_callback then
-            if saved_prev_stylus_callback and Device.input.registerStylusCallback then
-                Device.input:registerStylusCallback(saved_prev_stylus_callback)
-            elseif Device.input.unregisterStylusCallback then
-                Device.input:unregisterStylusCallback()
-            end
-            saved_prev_stylus_callback = nil
-            has_saved_prev_stylus_callback = false
-        elseif Device.input.unregisterStylusCallback then
-            Device.input:unregisterStylusCallback()
-        end
+    if Device.input and Device.input.unregisterStylusCallback then
+        Device.input:unregisterStylusCallback()
     end
     UIManager:setDirty("all", "ui")
 end
@@ -700,9 +614,7 @@ end
 function ScratchpadPopup:cycleMode()
     local next_mode = { floating = "docked", docked = "fullscreen", fullscreen = "floating" }
     self.mode = next_mode[self.mode] or "floating"
-    self._cycling_mode = true
     UIManager:close(self)
-    self._cycling_mode = nil
     self:init()
     UIManager:show(self, "ui")
 end
