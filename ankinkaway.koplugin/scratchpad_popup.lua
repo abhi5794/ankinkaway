@@ -51,7 +51,8 @@ local hook_installed = false
 local socket = require("socket")
 local PEN_HOLD_MS = 800 -- keep rejecting touches this long after the pen last reported anything
 local pen = { last_ms = 0, seen = 0, dropped = 0, fd_seen = false, stylus_cb = 0,
-    tool = nil, erasers = 0, last_slot_tool = nil }
+    tool = nil, erasers = 0, last_slot_tool = nil,
+    pen_fd = nil, nopos = 0, begun = 0, outside = 0 }
 
 local function now_ms()
     return math.floor(socket.gettime() * 1000)
@@ -80,6 +81,9 @@ local function installScribeInputHook()
         if fd then pen.fd_seen = true end
 
         -- Pen proximity, detected from event codes alone (does not rely on ev.fd existing).
+        if fd and ev.type == C.EV_KEY and (ev.code == C.BTN_TOOL_PEN or ev.code == C.BTN_TOOL_RUBBER) then
+            pen.pen_fd = fd
+        end
         if ev.type == C.EV_KEY and ev.code == C.BTN_TOOL_PEN then
             if ev.value ~= 0 then pen.tool = "pen" elseif pen.tool == "pen" then pen.tool = nil end
         elseif ev.type == C.EV_KEY and ev.code == C.BTN_TOOL_RUBBER then
@@ -92,7 +96,10 @@ local function installScribeInputHook()
 
         -- Palm rejection: while the pen is active, drop finger contact data. Releases
         -- (tracking id -1) and slot switches still pass so no touch gets stuck down.
-        if has_stylus_api and penActive() and ev.type == C.EV_ABS and (
+        -- Only drop events from a device other than the pen's own. The pen's coordinates may arrive as
+        -- ABS_MT_* too, so dropping by code alone (as before) killed the pen. With no fd info, drop nothing.
+        if has_stylus_api and fd and pen.pen_fd and fd ~= pen.pen_fd
+            and penActive() and ev.type == C.EV_ABS and (
             ev.code == C.ABS_MT_POSITION_X
             or ev.code == C.ABS_MT_POSITION_Y
             or ev.code == C.ABS_MT_TOUCH_MAJOR
@@ -531,10 +538,15 @@ function ScratchpadPopup:init()
             callback = function()
                 UIManager:show(InfoMessage:new{
                     text = string.format(
-                        "stylus API: %s\nevent hook: %s\nev.fd available: %s\npen events: %d\nstylus callbacks: %d\ntouch events dropped: %d\neraser strokes: %d\nlast slot.tool: %s\nBTN tool: %s",
+                        "stylus API: %s\nevent hook: %s\nev.fd available: %s\npen events: %d\nstylus callbacks: %d\ntouch events dropped: %d\neraser strokes: %d\nlast slot.tool: %s\nBTN tool: %s\nstrokes begun: %d\nno x/y: %d\noutside canvas: %d\nlast outside xy: %s\ncanvas: %s",
                         tostring(has_stylus_api), tostring(hook_installed), tostring(pen.fd_seen),
                         pen.seen, pen.stylus_cb, pen.dropped,
-                        pen.erasers, tostring(pen.last_slot_tool), tostring(pen.tool)
+                        pen.erasers, tostring(pen.last_slot_tool), tostring(pen.tool),
+                        pen.begun, pen.nopos, pen.outside, tostring(pen.last_xy),
+                        self.canvas and self.canvas.dimen
+                            and string.format("x=%s y=%s w=%s h=%s", tostring(self.canvas.dimen.x),
+                                tostring(self.canvas.dimen.y), tostring(self.canvas.dimen.w), tostring(self.canvas.dimen.h))
+                            or "?"
                     ),
                 })
             end,
@@ -597,7 +609,10 @@ function ScratchpadPopup:init()
                 end
                 return false
             end
-            if not slot.x or not slot.y then return false end
+            if not slot.x or not slot.y then
+                pen.nopos = pen.nopos + 1
+                return false
+            end
             pen.last_slot_tool = slot.tool
             -- Decide eraser from the explicit BTN_TOOL_RUBBER state when we have it; slot.tool alone
             -- flickered and turned pen strokes into erase strokes.
@@ -617,9 +632,12 @@ function ScratchpadPopup:init()
                 end
                 return true
             elseif self.canvas:containsPoint(slot.x, slot.y) then
+                pen.begun = pen.begun + 1
                 self.canvas:beginStroke(slot.x, slot.y, nil, is_eraser)
                 return true
             end
+            pen.outside = pen.outside + 1
+            pen.last_xy = string.format("%s,%s", tostring(slot.x), tostring(slot.y))
             return false
         end)
     end
