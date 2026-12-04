@@ -177,7 +177,7 @@ fn handle_method(state: &Arc<Mutex<AppState>>, method: &str, params: Value) -> R
                 answered_at: TimestampMillis::now(),
                 milliseconds_taken: 0,
                 custom_data: None,
-                from_queue: false,
+                from_queue: true,
             })?;
             Ok(serde_json::json!({ "answered": true }))
         }
